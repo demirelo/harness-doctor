@@ -556,10 +556,6 @@ def compact_json(
         }
         if diagnosis["coverage"] != coverage:
             mark("coverage")
-    for field in ("local_sessions", "top_threads"):
-        while diagnosis.get(field) and over_budget():
-            diagnosis[field].pop()
-            mark(field)
 
     if expanded:
         attribution = diagnosis["error_attribution"]
@@ -571,6 +567,17 @@ def compact_json(
             attribution["by_tool"] = dict(tools[:8])
             attribution["other_tool_errors"] = sum(count for _, count in tools[8:])
             mark("error_attribution.by_tool")
+        while len(attribution["top_error_sessions"]) > 1 and over_budget():
+            attribution["top_error_sessions"].pop()
+            mark("error_attribution.top_error_sessions")
+        while len(attribution["by_tool"]) > 5 and over_budget():
+            attribution["other_tool_errors"] += attribution["by_tool"].popitem()[1]
+            mark("error_attribution.by_tool")
+
+    for field in ("local_sessions", "top_threads"):
+        while len(diagnosis.get(field, [])) > 1 and over_budget():
+            diagnosis[field].pop()
+            mark(field)
 
     # Keep measurements and verification commands when a finding's prose exceeds the budget.
     if over_budget() and diagnosis["findings"]:
@@ -579,14 +586,15 @@ def compact_json(
             for lever in finding["levers"]:
                 lever.pop("steps", None)
         mark("findings.prose")
+    for field in ("local_sessions", "top_threads"):
+        while diagnosis.get(field) and over_budget():
+            diagnosis[field].pop()
+            mark(field)
     while len(diagnosis["findings"]) > 1 and over_budget():
         diagnosis["findings"].pop()
         mark("findings")
 
     if expanded:
-        while len(attribution["top_error_sessions"]) > 1 and over_budget():
-            attribution["top_error_sessions"].pop()
-            mark("error_attribution.top_error_sessions")
         while len(attribution["by_tool"]) > 1 and over_budget():
             attribution["other_tool_errors"] += attribution["by_tool"].popitem()[1]
             mark("error_attribution.by_tool")

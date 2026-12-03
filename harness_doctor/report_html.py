@@ -367,11 +367,11 @@ def _render_inventory(inventory: dict, fmt) -> str:
             if startup["initial_skill_samples"]:
                 skill_counts = (f"Median {fmt(startup['p50_initial_skill_count'])} skills, "
                                 f"~{fmt(startup['p50_initial_skill_tokens_estimate'])} tokens")
-                observed += (f'<div class="inv-line"><span>Initial skill listings ({startup["initial_skill_samples"]:,})</span>'
+                observed += (f'<div class="inv-line"><span class="muted">Initial skill listings ({startup["initial_skill_samples"]:,})</span>'
                              f'<span class="mono">{_esc(skill_counts)}</span></div>')
             if startup["prompt_snapshots"]:
                 prompt_size = f"Median {fmt(startup['p50_system_prompt_chars'])} system prompt characters"
-                observed += (f'<div class="inv-line"><span>Prompt snapshots ({startup["prompt_snapshots"]:,})</span>'
+                observed += (f'<div class="inv-line"><span class="muted">Prompt snapshots ({startup["prompt_snapshots"]:,})</span>'
                              f'<span class="mono">{_esc(prompt_size)}</span></div>')
         cards.append(
             f'<div class="card">'
@@ -461,12 +461,12 @@ def _render_errors(report: dict, fmt) -> str:
         codex_details = (f"Codex tool failures {codex['tool_errors']:,} · Inner nonzero process exits "
                          f"{attribution['inner_nonzero_process_exits']:,} · "
                          f"Affected wrappers {attribution['wrappers_with_nonzero_process_exits']:,}")
-        details += f'<p class="muted">{_esc(codex_details)}</p>'
+        details += f'<p class="muted" style="font-size:12px;margin:0 0 8px">{_esc(codex_details)}</p>'
     if (claude := report["by_provider"].get("claude-code")) and claude["hook_runs"]:
         hook_details = (f"Claude Code hook denials {claude['hook_denials']:,} / {claude['hook_denial_observations']:,}"
                         f" ({fmt(claude['hook_denial_rate'], 'hook_denial_rate')})"
                         f" · {claude['stop_hook_runs']:,} Stop hook runs")
-        details += f'<p class="muted">{_esc(hook_details)}</p>'
+        details += f'<p class="muted" style="font-size:12px;margin:0 0 8px">{_esc(hook_details)}</p>'
     exits = attribution["inner_nonzero_by_wrapper"]
     receipt_bars = _render_error_bars("Inner nonzero exits by wrapper", exits, "var(--accent)") if exits else ""
     return (
@@ -526,7 +526,7 @@ def _render_consumption(report: dict, consumption: dict | None, fmt) -> str:
         signal_html = ""
         if signal := CONSUMPTION_SIGNALS.get(crow.get("root_cause")):
             drivers = ", ".join(crow.get("drivers") or ()).replace("_", " ")
-            signal_html = (f'<p class="muted">{_esc(signal.capitalize())}'
+            signal_html = (f'<p class="muted" style="font-size:12px;margin-top:8px">{_esc(signal.capitalize())}'
                            f'{_esc(" · " + drivers) if drivers else ""}</p>')
         cards.append(
             f'<div class="card">'
