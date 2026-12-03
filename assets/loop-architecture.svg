@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 230" role="img" aria-label="Harness Doctor measure, diagnose, test, and verify loop">
+  <defs>
+    <style>
+      .sans { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Outer Dark Frame -->
+  <rect x="0" y="0" width="860" height="230" rx="14" fill="#0f172a" stroke="#334155" stroke-width="1.5"/>
+
+  <!-- Stage 1 -->
+  <rect x="24" y="22" width="186" height="146" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <rect x="38" y="36" width="28" height="20" rx="5" fill="#2563eb"/>
+  <text x="52" y="50" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#ffffff">01</text>
+  <text x="74" y="50" class="sans" font-size="13" font-weight="700" fill="#f8fafc">Read Local Logs</text>
+  <text x="38" y="76" class="sans" font-size="11.5" fill="#cbd5e1">Claude Code JSONL</text>
+  <text x="38" y="94" class="sans" font-size="11.5" fill="#cbd5e1">Codex session logs</text>
+  <text x="38" y="112" class="sans" font-size="11.5" fill="#cbd5e1">Antigravity transcripts</text>
+  <rect x="38" y="132" width="158" height="22" rx="5" fill="#0f172a"/>
+  <text x="117" y="147" text-anchor="middle" class="mono" font-size="10.5" fill="#6ee7b7">Read-only · 0 writes</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <path d="M214 95 L224 95 M220 90 L226 95 L220 100" fill="none" stroke="#60a5fa" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Stage 2 -->
+  <rect x="232" y="22" width="186" height="146" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <rect x="246" y="36" width="28" height="20" rx="5" fill="#2563eb"/>
+  <text x="260" y="50" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#ffffff">02</text>
+  <text x="282" y="50" class="sans" font-size="13" font-weight="700" fill="#f8fafc">Diagnose (doctor)</text>
+  <text x="246" y="76" class="sans" font-size="11.5" fill="#cbd5e1">Friction vs work split</text>
+  <text x="246" y="94" class="sans" font-size="11.5" fill="#cbd5e1">Cold-start inventory</text>
+  <text x="246" y="112" class="sans" font-size="11.5" fill="#cbd5e1">Strict privacy allowlist</text>
+  <rect x="246" y="132" width="158" height="22" rx="5" fill="#0f172a"/>
+  <text x="325" y="147" text-anchor="middle" class="mono" font-size="10.5" fill="#93c5fd">&lt; 8 KB agent JSON</text>
+
+  <!-- Arrow 2 -> 3 -->
+  <path d="M422 95 L432 95 M428 90 L434 95 L428 100" fill="none" stroke="#60a5fa" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Stage 3 -->
+  <rect x="440" y="22" width="186" height="146" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <rect x="454" y="36" width="28" height="20" rx="5" fill="#2563eb"/>
+  <text x="468" y="50" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#ffffff">03</text>
+  <text x="490" y="50" class="sans" font-size="13" font-weight="700" fill="#f8fafc">1 Reversible Edit</text>
+  <text x="454" y="76" class="sans" font-size="11.5" fill="#cbd5e1">Agent suggests top lever</text>
+  <text x="454" y="94" class="sans" font-size="11.5" fill="#cbd5e1">Ownership &amp; backup check</text>
+  <text x="454" y="112" class="sans" font-size="11.5" fill="#cbd5e1">Ask user before any edit</text>
+  <rect x="454" y="132" width="158" height="22" rx="5" fill="#0f172a"/>
+  <text x="533" y="147" text-anchor="middle" class="mono" font-size="10.5" fill="#fbbf24">Zero auto-mutations</text>
+
+  <!-- Arrow 3 -> 4 -->
+  <path d="M630 95 L640 95 M636 90 L642 95 L636 100" fill="none" stroke="#10b981" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Stage 4 -->
+  <rect x="648" y="22" width="188" height="146" rx="10" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <rect x="662" y="36" width="28" height="20" rx="5" fill="#10b981"/>
+  <text x="676" y="50" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#ffffff">04</text>
+  <text x="698" y="50" class="sans" font-size="13" font-weight="700" fill="#f8fafc">7-Day Delta</text>
+  <text x="662" y="76" class="sans" font-size="11.5" fill="#cbd5e1">delta --at YYYY-MM-DD</text>
+  <text x="662" y="94" class="sans" font-size="11.5" fill="#cbd5e1">Full UTC day noise band</text>
+  <text x="662" y="112" class="sans" font-size="11.5" fill="#cbd5e1">Keep wins · revert noise</text>
+  <rect x="662" y="132" width="160" height="22" rx="5" fill="#0f172a"/>
+  <text x="742" y="147" text-anchor="middle" class="mono" font-size="10.5" fill="#6ee7b7">Majority-day verdict</text>
+
+  <!-- Bottom Trust Bar -->
+  <rect x="24" y="182" width="812" height="30" rx="6" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <text x="430" y="201" text-anchor="middle" class="mono" font-size="11" fill="#94a3b8">Zero third-party deps  ·  Python 3.10+ stdlib  ·  Verified by zero-network &amp; zero-exec AST test</text>
+</svg>

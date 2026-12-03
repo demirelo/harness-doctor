@@ -1,0 +1,21 @@
+# Local telemetry snapshots, private intake notes, and dogfooding artifacts
+.local/
+snapshots/
+*.snapshot.json
+maintainer/
+*business-plan*
+*convergence*
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+
+# OS / Editor
+.DS_Store
+*.swp
+*.tmp
+
+*.profraw

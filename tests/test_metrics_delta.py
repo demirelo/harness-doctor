@@ -1,0 +1,618 @@
+"""Check denominators, UTC cutoffs, and delta verdicts."""
+
+import contextlib
+import io
+import json
+import os
+import tempfile
+import time
+import unittest
+from copy import deepcopy
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from harness_doctor.cli import main
+from harness_doctor.adapters.base import Window
+from harness_doctor.adapters.codex import CodexAdapter
+from harness_doctor.delta import compute_delta, load_snapshot
+from harness_doctor.findings import diagnose_snapshot
+from harness_doctor.metrics import _context_default, build_snapshot
+from harness_doctor.models import CollectedData, Coverage, HookMetric, Session, ToolMetric, TurnMetric
+
+
+DAY = 86_400
+START = (1_780_000_000 // DAY) * DAY
+
+
+def snapshot(start, *, days=6, count=25, context=100_000, provider="codex"):
+    session = Session("sess_test", "proj_test", transcript_bytes=2500, first_seen_ts=start)
+    for day in range(days):
+        for n in range(count):
+            timestamp = start + day * DAY + n
+            session.turns.append(TurnMetric(timestamp, "gpt-test", context, 0, 0, 200))
+            session.tools.append(ToolMetric(timestamp, "Read", 25.0, None))
+    data = CollectedData({(provider, session.session_hash): session}, {provider: Coverage([], status="observed")})
+    return build_snapshot(data, f"{days}d", start, start + days * DAY, [provider])
+
+
+class DeltaTests(unittest.TestCase):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+        self.codex = self.home / "private" / "sessions"
+        env = patch.dict(os.environ, {
+            "CODEX_HOME": str(self.codex.parent), "HARNESS_DOCTOR_HOME": str(self.home / "state"),
+            "HOME": str(self.home), "USERPROFILE": str(self.home),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+
+    def cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(list(args))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_empty_window_no_sources_and_parse_failure(self):
+        def check(status):
+            code, output, err = self.cli("doctor", "--providers", "codex", "--json")
+            self.assertEqual((code, err), (3, ""))
+            report = json.loads(output)
+            self.assertEqual(report["coverage_status"], status)
+            self.assertEqual(report["coverage"]["codex"]["status"], status)
+            self.assertEqual(report["findings"], [])
+            self.assertTrue(report["recovery"])
+            _, text, _ = self.cli("doctor", "--providers", "codex")
+            self.assertIn(f"Coverage {status}\n{report['recovery']}\n", text)
+            self.assertLess(text.index(report["recovery"]), text.index("Cold-start inventory"))
+            self.assertNotIn("prun", text.lower())
+            self.assertNotIn("healthy", text.lower())
+            inventory = report["inventory"]["by_provider"]["codex"]
+            self.assertEqual(inventory["mcp"]["usage"], {"status": "unknown", "count": None})
+            self.assertEqual(inventory["skills"]["usage"], {"status": "unknown", "count": None})
+
+        self.codex.parent.mkdir()
+        (self.codex.parent / "config.toml").write_text("[mcp_servers.example]\n", encoding="utf-8")
+        check("no_sources")
+        self.codex.mkdir()
+        path = self.codex / "test.jsonl"
+        path.write_text(json.dumps({"timestamp": START, "type": "session_meta"}) + "\n", encoding="utf-8")
+        check("empty_window")
+        path.write_text("broken\n" + json.dumps({"timestamp": "invalid"}) + "\n", encoding="utf-8")
+        check("parse_failure")
+
+    def test_delta_noise_primary_and_planted_shift(self):
+        before = snapshot(START)
+        after = snapshot(START + 6 * DAY)
+        equal = compute_delta(before, after, metric="avg_context_tokens")
+        self.assertEqual(equal["summary"]["improved_count"], 0)
+        self.assertEqual(equal["summary"]["regressed_count"], 0)
+        self.assertEqual(equal["overall"][0]["verdict"], "within_noise")
+        self.assertEqual(equal["overall"][0]["role"], "primary")
+        self.assertEqual(equal["by_provider"]["codex"][1]["role"], "exploratory")
+        shifted = compute_delta(before, snapshot(START + 6 * DAY, context=70_000), metric="avg_context_tokens")
+        self.assertEqual(shifted["overall"][0]["verdict"], "improved")
+        self.assertEqual(shifted["overall"][0]["diff"], -30_000)
+        self.assertEqual(shifted["overall"][1]["verdict"], "moved")
+        self.assertEqual(compute_delta(before, snapshot(START, context=70_000))["overall"][0]["verdict"], "moved")
+        small = compute_delta(before, snapshot(START + 6 * DAY, context=91_000))
+        self.assertEqual(small["overall"][0]["verdict"], "within_noise")
+        other_provider = compute_delta(before, snapshot(START + 6 * DAY, provider="claude-code"))
+        self.assertTrue(all(row["verdict"] == "not_comparable" for row in other_provider["overall"]))
+
+    def test_delta_requires_observations_and_qualifying_baseline_days(self):
+        before = snapshot(START)
+        few = snapshot(START + 6 * DAY, count=3, context=30_000)
+        self.assertEqual(compute_delta(before, few)["overall"][0]["verdict"], "insufficient_data")
+        short = snapshot(START, days=4)
+        movable = snapshot(START + 4 * DAY, days=4, context=30_000)
+        self.assertEqual(compute_delta(short, movable)["overall"][0]["verdict"], "insufficient_data")
+
+    def test_window_rates_and_percentiles_use_observations(self):
+        session = Session("sess_test", "proj_test")
+        session.turns.extend([TurnMetric(START, "gpt-test", 30, 0, 0, 0)] * 100)
+        session.turns.append(TurnMetric(START + DAY, "gpt-test", 20_000, 0, 0, 0))
+        session.tools.extend([ToolMetric(START, "Read", 1.0, None)] * 100)
+        session.tools.append(ToolMetric(START + DAY, "Read", 300.0, "file_not_found"))
+        session.tools.append(ToolMetric(START + DAY, "Read", 100.0, "permission_denied"))
+        session.tools.append(ToolMetric(START + DAY, "Read", 100.0, "network_or_api_error"))
+        data = CollectedData({("codex", "sess_test"): session}, {"codex": Coverage([], status="observed")})
+        result = build_snapshot(data, "2d", START, START + 2 * DAY, ["codex"])
+        self.assertAlmostEqual(result["overall"]["friction_rate"], 1 / 103)
+        self.assertAlmostEqual(result["overall"]["agent_or_env_rate"], 1 / 103)
+        self.assertAlmostEqual(result["overall"]["tool_error_rate"], 3 / 103)
+        self.assertEqual(result["overall"]["work_external_errors"], 1)
+        self.assertEqual(result["error_attribution"]["by_bucket"],
+                         {"harness_friction": 1, "agent_or_env": 1, "work_or_external": 1})
+        self.assertNotIn("completed_tools", result["overall"])
+        self.assertEqual(result["overall"]["p95_context_tokens"], 30)
+        self.assertEqual(result["daily"]["overall"][datetime.fromtimestamp(START + DAY, timezone.utc)
+                                                    .date().isoformat()]["friction_errors"], 1)
+
+    def test_at_partial_after_disk_and_exact_bounds(self):
+        day = datetime(2026, 1, 2, tzinfo=timezone.utc)
+        pivot = day.timestamp()
+        self.codex.mkdir(parents=True)
+        path = self.codex / "test.jsonl"
+        path.write_text("".join(json.dumps({
+            "timestamp": ts, "type": "token_usage_record",
+            "payload": {"usage": {"input_tokens": 42}},
+        }) + "\n" for ts in (pivot - 1, pivot, pivot + 50)), encoding="utf-8")
+        with patch("harness_doctor.cli.time.time", return_value=pivot + 50):
+            code, output, err = self.cli("delta", "--at", "2026-01-02",
+                                         "--providers", "codex", "--json")
+        self.assertEqual((code, err), (0, ""))
+        report = json.loads(output)
+        self.assertTrue(report["partial_after"])
+        self.assertEqual(report["before_window"]["duration_hours"], 7 * 24)
+        self.assertEqual(report["before_coverage"]["codex"]["files_skipped_stale"], 0)
+        self.assertEqual(report["after_coverage"]["codex"]["files_scanned"], 1)
+        self.assertEqual(report["before_window"]["until_utc"], datetime.fromtimestamp(pivot, timezone.utc).isoformat())
+        self.assertEqual(report["before_window"]["until_utc"], report["after_window"]["since_utc"])
+        self.assertEqual(report["overall"][0]["observations_before"], 1)
+        self.assertEqual(report["overall"][0]["observations_after"], 1)
+        self.assertTrue(all(row["reason"] == "historical_disk_unavailable" for row in report["overall"][-2:]))
+        cache_per_tool = next(row for row in report["overall"] if row["metric"] == "cache_read_per_tool")
+        self.assertEqual(cache_per_tool["reason"], "partial_after")
+
+    def test_delta_ignores_partial_utc_dates_and_requires_three_after_days(self):
+        before, after = snapshot(START), snapshot(START + 6 * DAY, context=60_000)
+        before["window"]["since_utc"] = datetime.fromtimestamp(START + 1, timezone.utc).isoformat()
+        after["window"]["since_utc"] = datetime.fromtimestamp(START + 6 * DAY + 1, timezone.utc).isoformat()
+        after["window"]["until_utc"] = datetime.fromtimestamp(START + 12 * DAY - 1, timezone.utc).isoformat()
+        row = compute_delta(before, after, metric="avg_context_tokens")["overall"][0]
+        self.assertEqual((row["qualifying_baseline_days"], row["qualifying_after_days"], row["verdict"]),
+                         (5, 4, "improved"))
+        kept = list(after["daily"]["overall"])[1:3]
+        after["daily"]["overall"] = {day: after["daily"]["overall"][day] for day in kept}
+        row = compute_delta(before, after, metric="avg_context_tokens")["overall"][0]
+        self.assertEqual((row["qualifying_after_days"], row["verdict"]), (2, "insufficient_data"))
+
+    def test_delta_requires_a_strict_majority_crossing_the_pooled_edge(self):
+        before, after = snapshot(START), snapshot(START + 6 * DAY, context=150_000)
+        days = list(after["daily"]["overall"].values())
+        for row, value in zip(days, (400_000, 400_000, 50_000, 50_000)):
+            row["avg_context_tokens"] = value
+        for row in days[4:]:
+            row["context_count"] = 0
+        result = compute_delta(before, after, metric="avg_context_tokens")["overall"][0]
+        self.assertEqual((result["after_days_crossing_same_edge"], result["qualifying_after_days"], result["verdict"]),
+                         (2, 4, "within_noise"))
+        days[2]["avg_context_tokens"] = 120_000
+        self.assertEqual(compute_delta(before, after, metric="avg_context_tokens")["overall"][0]["verdict"], "regressed")
+        for row, value in zip(days, (400_000, 50_000, 50_000, 50_000)):
+            row["avg_context_tokens"] = value
+        self.assertEqual(compute_delta(before, after, metric="avg_context_tokens")["overall"][0]["verdict"],
+                         "within_noise")
+
+    def test_coverage_withholds_aggregate_and_preserves_matching_provider(self):
+        before, after = snapshot(START), snapshot(START + 6 * DAY, context=60_000)
+        for report in (before, after):
+            report["providers"].append("antigravity")
+            report["by_provider"]["antigravity"] = {"turns": 20 if report is before else 0}
+            report["daily"]["by_provider"]["antigravity"] = {}
+        after["coverage_status"] = "partial_coverage"
+        report = compute_delta(before, after, metric="avg_context_tokens", partial_after=True)
+        self.assertEqual(report["overall"][0]["reason"], "observed_provider_set_changed")
+        self.assertEqual(report["by_provider"]["codex"][0]["verdict"], "improved")
+        selected = compute_delta(before, after, metric="avg_context_tokens", providers=["codex"])
+        self.assertEqual(selected["overall"][0]["verdict"], "improved")
+        after["by_provider"]["antigravity"]["turns"] = 20
+        self.assertEqual(compute_delta(before, after)["overall"][0]["reason"], "coverage_degraded")
+
+    def test_saved_delta_withholds_degraded_provider_but_keeps_unaffected_provider(self):
+        before, after = snapshot(START), snapshot(START + 6 * DAY, context=60_000)
+        for report in (before, after):
+            report["providers"].append("claude-code")
+            report["by_provider"]["claude-code"] = deepcopy(report["by_provider"]["codex"])
+            report["daily"]["by_provider"]["claude-code"] = deepcopy(report["daily"]["by_provider"]["codex"])
+            report["coverage"]["claude-code"] = {**report["coverage"]["codex"], "files_scanned": 1}
+        after["coverage_status"] = "partial_coverage"
+        after["coverage"]["codex"]["parse_warnings"] = 1  # Older 0.3 marked this provider as observed.
+        paths = [self.home / "before.json", self.home / "after.json"]
+        for path, report in zip(paths, (before, after)):
+            path.write_text(json.dumps(report), encoding="utf-8")
+        before, after = map(load_snapshot, paths)
+        kwargs = {"metric": "avg_context_tokens"}
+        delta = compute_delta(before, after, **kwargs)
+        self.assertEqual(delta["overall"][0]["reason"], "coverage_degraded")
+        self.assertEqual(delta["by_provider"]["codex"][0]["reason"], "coverage_degraded")
+        self.assertEqual(delta["by_provider"]["claude-code"][0]["verdict"], "improved")
+        codex = compute_delta(before, after, providers=["codex"], **kwargs)
+        self.assertEqual(codex["overall"][0]["reason"], "coverage_degraded")
+
+    def test_metric_definitions_and_legacy_snapshot_disk_comparability(self):
+        before, after = snapshot(START), snapshot(START + 6 * DAY, context=60_000)
+        future = deepcopy(after)
+        future["metric_definitions_version"] = "3"
+        report = compute_delta(before, future)
+        rows = {row["metric"]: row for row in report["overall"]}
+        for key in ("friction_rate", "agent_or_env_rate"):
+            self.assertEqual(rows[key]["reason"], "metric_definitions_changed")
+        for key in ("transcript_total_mb", "transcript_max_session_mb"):
+            self.assertEqual(rows[key]["verdict"], "not_comparable")
+        legacy = deepcopy(before)
+        legacy["schema_version"] = "0.2"
+        del legacy["metric_definitions_version"]
+        for row in [legacy["overall"], legacy["by_provider"]["codex"], *legacy["daily"]["overall"].values(),
+                    *legacy["daily"]["by_provider"]["codex"].values()]:
+            row["completed_tools"] = row.pop("completed_tool_calls")
+            row["hook_denial_basis"] = "completed_tools"
+            if "transcript_total_mb" in row:
+                row["active_transcript_total_mb"] = row.pop("transcript_total_mb")
+            for key in ("agent_or_env_rate", "main_cold_start_avg_context_tokens",
+                        "main_cold_start_avg_cache_write_tokens", "strained_thread_rate"):
+                row[key] = {"private-canary": "unchecked"}
+            row["main_cold_start_context_count"] = "unchecked"
+            del row["tool_latency_samples"]
+        path = self.home / "legacy.json"
+        path.write_text(json.dumps(legacy), encoding="utf-8")
+        loaded = load_snapshot(path)
+        self.assertNotIn("private-canary", json.dumps(loaded))
+        rows = {row["metric"]: row for row in compute_delta(loaded, after)["overall"]}
+        self.assertEqual(rows["friction_rate"]["reason"], "metric_definitions_changed")
+        self.assertEqual(rows["avg_context_tokens"]["verdict"], "moved")
+        self.assertEqual(rows["main_cold_start_avg_context_tokens"]["reason"], "schema_version_mismatch")
+        self.assertEqual(rows["main_cold_start_avg_context_tokens"]["verdict"], "not_comparable")
+        self.assertIsNone(rows["main_cold_start_avg_context_tokens"]["before"])
+        self.assertEqual(rows["agent_or_env_rate"]["reason"], "schema_version_mismatch")
+        self.assertEqual(rows["tool_latency_p50_ms"]["reason"], "metric_unavailable")
+
+    def test_single_pass_delta_and_frozen_stale_file_parity(self):
+        pivot = datetime(2026, 1, 2, tzinfo=timezone.utc).timestamp()
+        self.codex.mkdir(parents=True)
+        thread = self.codex / "thread.jsonl"
+        stale = self.codex / "stale.jsonl"
+        events = (
+            (pivot - 8 * DAY, "token_usage_record", {"usage": {"input_tokens": 500}}),
+            (pivot - 2, "response_item", {"type": "function_call", "call_id": "late", "name": "Read"}),
+            (pivot - 1, "token_usage_record", {"usage": {"input_tokens": 500}}),
+            (pivot, "response_item", {"type": "function_call_output", "call_id": "late", "output": "done"}),
+            (pivot + 1, "token_usage_record", {"usage": {"input_tokens": 500}}),
+        )
+        thread.write_text("".join(json.dumps({"timestamp": ts, "type": kind, "payload": payload}) + "\n"
+                                  for ts, kind, payload in events), encoding="utf-8")
+        os.utime(thread, (pivot + 8 * DAY, pivot + 8 * DAY))
+        stale.write_text(json.dumps({"timestamp": pivot - 8 * DAY, "type": "token_usage_record",
+                                     "payload": {"usage": {"input_tokens": 1000}}}) + "\n", encoding="utf-8")
+        os.utime(stale, (pivot - 8 * DAY, pivot - 8 * DAY))
+        adapter = CodexAdapter([self.codex], salt="fixture")
+        before, after = Window(pivot - 7 * DAY, pivot), Window(pivot, pivot + 7 * DAY)
+        with patch.object(adapter, "parse_file", wraps=adapter.parse_file) as parse:
+            first, second = adapter.collect_windows(before, after)
+        self.assertEqual(parse.call_count, 1)
+        self.assertEqual(first.coverage["codex"].files_skipped_stale, 1)
+        self.assertEqual(second.coverage["codex"].files_scanned, 1)
+        self.assertEqual(len(next(iter(first.sessions.values())).pending), 1)
+        self.assertEqual(second.tools[0].duration_ms, 2000)
+        self.assertEqual([turn.is_cold_start for turn in first.turns + second.turns], [False, False])
+        stale.unlink()
+        for window, result in ((before, first), (after, second)):
+            individual = adapter.collect(window.since, window.until)
+            self.assertEqual(individual.sessions, result.sessions)
+        os.utime(thread, (before.since - 3600, before.since - 3600))
+        self.assertEqual(adapter.collect(before.since, before.until).coverage["codex"].files_scanned, 1)
+        with patch.object(CodexAdapter, "parse_file", autospec=True, side_effect=CodexAdapter.parse_file) as parse:
+            with patch("harness_doctor.cli.time.time", return_value=after.until):
+                self.assertEqual(self.cli("delta", "--at", "2026-01-02", "--providers", "codex", "--json")[0], 0)
+            self.assertEqual(parse.call_count, 1)
+
+    def test_context_defaults_and_cold_start_finding_use_main_threads(self):
+        for model, expected in {
+            "claude-opus-5-5": 1_000_000, "claude-opus-5.5": 1_000_000,
+            "claude-sonnet-5-5": 200_000, "claude-haiku-5-5": 200_000,
+            "gpt-6.2-astra": 200_000, "gpt-6.2-sol": 200_000, "gpt-6-luna": 200_000,
+            "gemini-4-neon-high": 1_000_000, "model_0a1b2c3d": 0,
+        }.items():
+            self.assertEqual(_context_default(model), expected)
+        turn_main = TurnMetric(START, "gpt-6-luna", 10_000, 0, 0, 0, is_cold_start=True)
+        turn_sub = TurnMetric(START, "gpt-6-luna", 100_000, 0, 20_000, 0, is_cold_start=True)
+        sessions = {
+            ("codex", "main"): Session("main", "proj", turns=[turn_main]),
+            ("codex", "sub"): Session("sub", "proj", turns=[turn_sub], kind="subagent"),
+        }
+        data = CollectedData(sessions, {"codex": Coverage([], status="observed")})
+        report = build_snapshot(data, "24h", START, START + DAY, ["codex"])
+        self.assertEqual(report["overall"]["subagent_cold_start_avg_cache_write_tokens"], 20_000)
+        self.assertNotIn("cold-start", [finding.id for finding in diagnose_snapshot(report)])
+        turn_main.input_tokens = 53_492
+        report = build_snapshot(data, "24h", START, START + DAY, ["codex"])
+        finding = next(finding for finding in diagnose_snapshot(report) if finding.id == "cold-start")
+        self.assertEqual((finding.observed, finding.threshold, finding.denominator), (53_492, 45_000, 1))
+        self.assertIn("--days 7 --providers codex --metric main_cold_start_avg_context_tokens", finding.verify.command)
+
+    def test_cold_start_targets_largest_measured_contributor_and_explains_unknown_remainder(self):
+        report = snapshot(START)
+        row = report["by_provider"]["codex"]
+        row.update({"main_cold_start_avg_context_tokens": 68_000, "main_cold_start_context_count": 25})
+        inventory = {
+            "rules": {"tokens_estimate": 1700}, "skills": {"description_tokens_estimate": 2600},
+            "mcp": {"count": 12},
+        }
+        shared = {"description_tokens_estimate": 3900}
+        report["cold_start_inventory"] = {
+            "by_provider": {"codex": inventory}, "shared_skills": shared,
+        }
+        finding, = diagnose_snapshot(report)
+        self.assertIn("outside user rules", finding.levers[0].action)
+        self.assertEqual(finding.culprits[0]["mcp_servers"], 12)
+        self.assertEqual(finding.culprits[0]["estimated_inventory_pct_of_cold_start"], 12.1)
+        self.assertIn("Built-in prompts, project configuration, plugins", finding.evidence_note)
+        self.assertIsNotNone(finding.deletion_safety_check)
+
+        inventory["skills"]["description_tokens_estimate"] = 10_000
+        shared["description_tokens_estimate"] = 12_000
+        finding, = diagnose_snapshot(report)
+        self.assertEqual(finding.levers[0].target_config_logical_path, "~/.agents/skills")
+        self.assertIn("skill description", finding.levers[0].action)
+
+        inventory["rules"]["tokens_estimate"] = 25_000
+        finding, = diagnose_snapshot(report)
+        self.assertIn("shorter user rule", finding.levers[0].action)
+        self.assertNotIn("Most cold-start tokens", finding.evidence_note)
+
+    def test_model_capacity_inference_applies_across_threads(self):
+        s_high = Session("high", "proj", turns=[TurnMetric(START, "claude-haiku-5-5", 350_000, 0, 0, 0)])
+        s_mid = Session("mid", "proj", turns=[TurnMetric(START + 1, "claude-haiku-5-5", 190_000, 0, 0, 0)])
+        data = CollectedData(
+            {("claude-code", "high"): s_high, ("claude-code", "mid"): s_mid},
+            {"claude-code": Coverage([], status="observed")},
+        )
+        report = build_snapshot(data, "24h", START, START + DAY, ["claude-code"])
+        by_hash = {row["session_hash"]: row for row in report["sessions"]}
+        self.assertEqual(by_hash["high"]["context_window_tokens"], 1_000_000)
+        self.assertEqual(by_hash["mid"]["context_window_tokens"], 1_000_000)
+        self.assertEqual(by_hash["mid"]["window_source"], "inferred")
+        self.assertEqual(report["by_provider"]["claude-code"]["strained_threads"], 0)
+        self.assertEqual(report["by_provider"]["claude-code"]["strained_thread_rate"], 0.0)
+
+    def test_at_mode_shared_parse_warnings_withhold_verdict(self):
+        pivot = datetime(2026, 1, 8, tzinfo=timezone.utc).timestamp()
+        self.codex.mkdir(parents=True)
+        claude_proj = self.home / "claude_cfg" / "projects" / "proj"
+        claude_proj.mkdir(parents=True)
+
+        codex_lines = []
+        claude_lines = []
+        for offset in range(-7, 7):
+            day_ts = pivot + offset * DAY
+            for n in range(25):
+                ts = day_ts + n * 10
+                codex_lines.append(json.dumps({
+                    "timestamp": ts, "type": "token_usage_record",
+                    "payload": {"usage": {"input_tokens": 2000}},
+                }))
+                if offset < 0:
+                    claude_lines.append(json.dumps({
+                        "type": "assistant", "timestamp": ts, "sessionId": f"c_{offset}",
+                        "message": {"id": f"m_{offset}_{n}", "model": "claude-sonnet-5-5",
+                                    "usage": {"input_tokens": 2000, "output_tokens": 10}, "content": []},
+                    }))
+                elif n < 20:
+                    claude_lines.append(json.dumps({
+                        "type": "assistant", "timestamp": ts, "sessionId": f"c_{offset}",
+                        "message": {"id": f"m_{offset}_{n}", "model": "claude-sonnet-5-5",
+                                    "usage": {"input_tokens": 1000, "output_tokens": 10}, "content": []},
+                    }))
+                else:
+                    claude_lines.append("{corrupted json line in after window")
+
+        (self.codex / "codex.jsonl").write_text("\n".join(codex_lines) + "\n", encoding="utf-8")
+        (claude_proj / "claude.jsonl").write_text("\n".join(claude_lines) + "\n", encoding="utf-8")
+        os.utime(self.codex / "codex.jsonl", (pivot + 7 * DAY, pivot + 7 * DAY))
+        os.utime(claude_proj / "claude.jsonl", (pivot + 7 * DAY, pivot + 7 * DAY))
+
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.home / "claude_cfg")}), \
+             patch("harness_doctor.cli.time.time", return_value=pivot + 7 * DAY):
+            code, output, err = self.cli(
+                "delta", "--at", "2026-01-08", "--days", "7",
+                "--providers", "claude-code,codex", "--metric", "avg_context_tokens", "--json",
+            )
+        self.assertEqual((code, err), (0, ""))
+        report = json.loads(output)
+        self.assertEqual(report["overall"][0]["verdict"], "not_comparable")
+        self.assertEqual(report["overall"][0]["reason"], "coverage_degraded")
+        self.assertEqual(report["by_provider"]["claude-code"][0]["verdict"], "not_comparable")
+        self.assertEqual(report["by_provider"]["claude-code"][0]["reason"], "coverage_degraded")
+        self.assertEqual(report["by_provider"]["codex"][0]["verdict"], "within_noise")
+
+    def test_context_finding_and_verification_measure_the_same_thread_rate(self):
+        def report(start, strained):
+            sessions = {}
+            for index in range(26):
+                model = "model_01234567" if index == 25 else "gpt-6-luna"
+                context = 190_000 if index < strained else 10_000
+                turns = [TurnMetric(start + day * DAY + index, model, context, 0, 0, 0) for day in range(6)]
+                sessions["codex", str(index)] = Session(str(index), "proj", turns=turns)
+            data = CollectedData(sessions, {"codex": Coverage([], status="observed")})
+            return build_snapshot(data, "6d", start, start + 6 * DAY, ["codex"])
+
+        before, after = report(START, 6), report(START + 6 * DAY, 1)
+        finding, = diagnose_snapshot(before)
+        self.assertEqual((finding.id, finding.observed, finding.threshold, finding.denominator, finding.unit),
+                         ("ctx-bloat", 6 / 25, .20, 25, "rate"))
+        self.assertIn("model defaults", finding.evidence_note)
+        self.assertIsNone(finding.deletion_safety_check)
+        delta = compute_delta(before, after, metric=finding.verify.metric)
+        row = next(row for row in delta["overall"] if row["role"] == "primary")
+        self.assertEqual((row["metric"], row["before"], row["after"], row["observations_before"], row["verdict"]),
+                         ("strained_thread_rate", 6 / 25, 1 / 25, 25, "improved"))
+        self.assertEqual((row["qualifying_baseline_days"], row["qualifying_after_days"]), (6, 6))
+
+    def test_hook_findings_have_distinct_ids_and_only_disabling_has_safety_check(self):
+        session = Session("test", "proj", hooks=[HookMetric(START, "Stop", "Stop", 300, i < 3) for i in range(10)])
+        data = CollectedData({("codex", "test"): session}, {"codex": Coverage([], status="observed")})
+        report = build_snapshot(data, "24h", START, START + DAY, ["codex"])
+        findings = {finding.id: finding.as_dict() for finding in diagnose_snapshot(report)}
+        self.assertEqual(set(findings), {"hook-latency", "hook-denials"})
+        self.assertIn("deletion_safety_check", findings["hook-latency"])
+        self.assertNotIn("deletion_safety_check", findings["hook-denials"])
+
+    def test_invalid_snapshots_and_arguments_return_sanitized_json(self):
+        private = self.home / "private-user-canary.json"
+        other = self.home / "valid.json"
+        other.write_text(json.dumps(snapshot(START)), encoding="utf-8")
+        for content in ("", "{}", "[]", "{private-user-canary", '{"schema_version":"0.1"}'):
+            private.write_text(content, encoding="utf-8")
+            code, out, err = self.cli("delta", str(private), str(other), "--json")
+            self.assertEqual(code, 2)
+            self.assertIn("error", json.loads(out))
+            self.assertNotIn("private-user-canary", out + err)
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(len(err.splitlines()), 1)
+        code, out, err = self.cli("doctor", "--window", "private-user-canary", "--json")
+        self.assertEqual(code, 2)
+        self.assertIn("error", json.loads(out))
+        self.assertNotIn("private-user-canary", out + err)
+        code, out, err = self.cli("sessions", "--sort", "private-user-canary", "--json")
+        self.assertEqual(code, 2)
+        for value in ("context", "max_context", "context_share", "cache", "friction", "errors", "disk", "turns"):
+            self.assertIn(value, json.loads(out)["error"])
+        self.assertNotIn("private-user-canary", out + err)
+        for option in ("--html", "--reveal-local", "--thresholds"):
+            self.assertEqual(self.cli("doctor", option, "--json")[0], 2)
+
+    def test_codex_quota_and_consumption_summary_redacts_credits_and_computes_pace(self):
+        ts = START + 2 * DAY
+        window_minutes = 7 * 24 * 60
+        resets_at = ts + int(0.70 * window_minutes * 60)  # 30% elapsed -> 60% used = 2.0x pace
+        records = [
+            {"timestamp": ts + idx, "type": "token_usage_record",
+             "payload": {"model": "gpt-6-luna", "usage": {"input_tokens": 25_000, "cached_input_tokens": 15_000, "output_tokens": 1_000}}}
+            for idx in range(12)
+        ]
+        records.append({
+            "timestamp": ts + 20, "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {"last_token_usage": {"input_tokens": 25_000, "cached_input_tokens": 15_000, "output_tokens": 1_000}},
+                "rate_limits": {
+                    "plan_type": "pro",
+                    "limit_name": "PRIVATE_LIMIT_NAME_CANARY",
+                    "primary": {"used_percent": 60.0, "window_minutes": window_minutes, "resets_at": resets_at},
+                    "credits": {"has_credits": True, "balance": "CANARY_BALANCE_999"},
+                },
+            },
+        })
+        self.codex.mkdir(parents=True)
+        (self.codex / "quota.jsonl").write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+        with patch("harness_doctor.cli.time.time", return_value=ts + 120):
+            code, out, err = self.cli("doctor", "--window", "24h", "--providers", "codex", "--errors", "--json")
+        self.assertEqual((code, err), (0, ""))
+        self.assertLess(len(out.encode("utf-8")), 8000)
+        for canary in ("CANARY_BALANCE_999", "PRIVATE_LIMIT_NAME_CANARY", "credits"):
+            self.assertNotIn(canary, out)
+        compact = json.loads(out)
+        codex_cons = compact["consumption"]["by_provider"]["codex"]
+        self.assertEqual(codex_cons["status"], "fast")
+        self.assertEqual(codex_cons["quota_used_pct"], 60.0)
+        self.assertAlmostEqual(codex_cons["quota_pace"], 2.0)
+        pace = next(f for f in compact["findings"] if f["id"] == "usage-pace")
+        self.assertEqual(pace["observed"], 2.0)
+        self.assertEqual(pace["culprits"][0]["root_cause"], "workload_driven")
+
+    def test_calibrate_and_set_override_thresholds_and_detect_harness_vs_workload_burn(self):
+        claude_dir = self.home / "claude_cfg"
+        claude_dir.mkdir(parents=True)
+        self.codex.mkdir(parents=True)
+        now = START + 10 * DAY
+
+        def write_history(base_ts: float, days: int, *, claude_turns_per_day: int, cold: int, ctx: int, err_count: int = 0):
+            (claude_dir / "projects").mkdir(parents=True, exist_ok=True)
+            for p in (claude_dir / "projects").glob("*.jsonl"):
+                p.unlink()
+            by_session: dict[str, list[dict]] = {}
+            codex_records = []
+            for d in range(days):
+                day_ts = base_ts + d * DAY
+                for n in range(claude_turns_per_day):
+                    tid = f"t_{int(base_ts)}_{d}_{n // 5}"
+                    bucket = by_session.setdefault(tid, [])
+                    inp = cold if n % 5 == 0 else ctx
+                    bucket.append({
+                        "type": "assistant", "timestamp": day_ts + n * 10, "sessionId": tid,
+                        "message": {"id": f"m_{d}_{n}", "model": "claude-sonnet-5-5",
+                                    "usage": {"input_tokens": inp, "cache_read_input_tokens": 0, "output_tokens": 200},
+                                    "content": [{"type": "tool_use", "id": f"c_{d}_{n}", "name": "Read"}]},
+                    })
+                    is_err = d == days - 1 and n < err_count
+                    bucket.append({
+                        "type": "user", "timestamp": day_ts + n * 10 + 1, "sessionId": tid,
+                        "message": {"content": [{
+                            "type": "tool_result", "tool_use_id": f"c_{d}_{n}",
+                            "is_error": is_err,
+                            "content": "Error: permission denied" if is_err else "ok",
+                        }]},
+                    })
+                for n in range(25):
+                    codex_records.append({
+                        "timestamp": day_ts + n * 10, "type": "token_usage_record",
+                        "payload": {"model": "gpt-6-luna", "usage": {"input_tokens": 20_000, "cached_input_tokens": 10_000, "output_tokens": 100}},
+                    })
+            for tid, bucket in by_session.items():
+                (claude_dir / "projects" / f"{tid}.jsonl").write_text(
+                    "\n".join(json.dumps(r) for r in bucket) + "\n", encoding="utf-8",
+                )
+            (self.codex / "work.jsonl").write_text("\n".join(json.dumps(r) for r in codex_records) + "\n", encoding="utf-8")
+
+        write_history(START, 7, claude_turns_per_day=20, cold=20_000, ctx=20_000)
+        tpath = self.home / "custom-thresholds.json"
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_dir)}), \
+             patch("harness_doctor.cli.time.time", return_value=START + 7 * DAY):
+            code, out, err = self.cli("doctor", "--window", "7d", "--providers", "claude-code,codex",
+                                      "--calibrate", "--thresholds", str(tpath), "--json")
+        self.assertEqual((code, err), (0, ""))
+        self.assertTrue(tpath.is_file())
+        saved = json.loads(tpath.read_text(encoding="utf-8"))
+        self.assertEqual(saved["thresholds"]["by_provider"]["claude-code"]["main_cold_start_avg_context_tokens"]["intent"], "guardrail")
+        self.assertEqual(saved["thresholds"]["by_provider"]["claude-code"]["main_cold_start_avg_context_tokens"]["value"], 25_000)
+
+        # User target override triggers finding below default 45k, and =off disables check.
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_dir)}), \
+             patch("harness_doctor.cli.time.time", return_value=START + 7 * DAY):
+            code, out, err = self.cli(
+                "doctor", "--window", "24h", "--providers", "claude-code,codex",
+                "--thresholds", str(tpath),
+                "--set", "claude-code.cold_start=15000:target",
+                "--set", "codex.cold_start=off", "--json",
+            )
+        self.assertEqual((code, err), (0, ""))
+        compact = json.loads(out)
+        cold = next(f for f in compact["findings"] if f["id"] == "cold-start")
+        self.assertEqual((cold["provider"], cold["threshold"], cold["threshold_source"], cold["threshold_intent"]),
+                         ("claude-code", 15_000.0, "user", "target"))
+
+        # Harness-related fast burn: steady 20 turns/day, bloated 60k tokens/turn -> 3.0x burn without volume spike.
+        write_history(now - 24 * 3600, 1, claude_turns_per_day=20, cold=60_000, ctx=60_000)
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_dir)}), \
+             patch("harness_doctor.cli.time.time", return_value=now):
+            code, out, err = self.cli("doctor", "--window", "24h", "--providers", "claude-code", "--thresholds", str(tpath), "--json")
+        self.assertEqual((code, err), (0, ""))
+        c_row = json.loads(out)["consumption"]["by_provider"]["claude-code"]
+        self.assertEqual((c_row["status"], c_row["root_cause"]), ("fast", "harness_related"))
+        self.assertIn("cold_start_bloat", c_row["drivers"])
+
+        # Workload-driven fast burn: 2.5x turns/day, healthy 20k tokens/turn -> workload_driven, zero drivers.
+        write_history(now - 24 * 3600, 1, claude_turns_per_day=50, cold=20_000, ctx=20_000)
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_dir)}), \
+             patch("harness_doctor.cli.time.time", return_value=now):
+            code, out, err = self.cli("doctor", "--window", "24h", "--providers", "claude-code",
+                                      "--thresholds", str(tpath), "--set", "claude-code.cold_start=30000:guardrail", "--json")
+        self.assertEqual((code, err), (0, ""))
+        compact = json.loads(out)
+        c_row = compact["consumption"]["by_provider"]["claude-code"]
+        self.assertEqual((c_row["status"], c_row["root_cause"], c_row.get("drivers", [])), ("fast", "workload_driven", []))
+        pace = next(f for f in compact["findings"] if f["id"] == "usage-pace")
+        self.assertIn("No harness regression detected", pace["levers"][0]["action"])
+
+        # Mixed fast burn: 2x turns/day + high permission friction churn.
+        write_history(now - 24 * 3600, 1, claude_turns_per_day=45, cold=20_000, ctx=20_000, err_count=10)
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_dir)}), \
+             patch("harness_doctor.cli.time.time", return_value=now):
+            code, out, err = self.cli("doctor", "--window", "24h", "--providers", "claude-code", "--thresholds", str(tpath), "--json")
+        self.assertEqual((code, err), (0, ""))
+        c_row = json.loads(out)["consumption"]["by_provider"]["claude-code"]
+        self.assertEqual((c_row["status"], c_row["root_cause"]), ("fast", "mixed"))
+        self.assertIn("retry_churn", c_row["drivers"])

@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 390" role="img" aria-label="Harness Doctor terminal triage preview">
+  <defs>
+    <style>
+      .sans { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Outer Terminal Window -->
+  <rect x="0" y="0" width="860" height="390" rx="14" fill="#0f172a" stroke="#334155" stroke-width="1.5"/>
+
+  <!-- Title Bar -->
+  <path d="M14 0 H846 A14 14 0 0 1 860 14 V38 H0 V14 A14 14 0 0 1 14 0 Z" fill="#1e293b"/>
+  <line x1="0" y1="38" x2="860" y2="38" stroke="#334155" stroke-width="1"/>
+  <circle cx="22" cy="19" r="5.5" fill="#ef4444"/>
+  <circle cx="40" cy="19" r="5.5" fill="#f59e0b"/>
+  <circle cx="58" cy="19" r="5.5" fill="#10b981"/>
+  <text x="430" y="23" text-anchor="middle" class="mono" font-size="12" fill="#94a3b8">harness-doctor doctor --window 24h</text>
+
+  <!-- Headline Coverage Bar -->
+  <text x="24" y="64" class="mono" font-size="12.5" font-weight="700" fill="#60a5fa">HARNESS DOCTOR 0.1.0</text>
+  <text x="192" y="64" class="mono" font-size="12" fill="#94a3b8">·  24h  ·  355 threads  ·  3 providers  ·</text>
+  <text x="498" y="64" class="mono" font-size="12" font-weight="700" fill="#34d399">Coverage: observed</text>
+  <text x="642" y="64" class="mono" font-size="12" fill="#94a3b8">·  3,042 stale skipped</text>
+
+  <!-- Provider Table Card -->
+  <rect x="24" y="78" width="812" height="122" rx="8" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <text x="42"  y="99" class="mono" font-size="11" font-weight="700" fill="#94a3b8">PROVIDER</text>
+  <text x="248" y="99" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#94a3b8">THREADS</text>
+  <text x="358" y="99" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#94a3b8">COMPLETED</text>
+  <text x="462" y="99" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#94a3b8">FRICTION</text>
+  <text x="572" y="99" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#94a3b8">AGENT/ENV</text>
+  <text x="688" y="99" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#94a3b8">AVG CTX</text>
+  <text x="818" y="99" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#94a3b8">CACHE R / TOOL</text>
+  <line x1="40" y1="108" x2="820" y2="108" stroke="#334155" stroke-width="1"/>
+
+  <!-- Row 1: Claude Code -->
+  <text x="42"  y="128" class="mono" font-size="12" fill="#e2e8f0">claude-code</text>
+  <text x="248" y="128" text-anchor="end" class="mono" font-size="12" fill="#cbd5e1">214</text>
+  <text x="358" y="128" text-anchor="end" class="mono" font-size="12" fill="#cbd5e1">6,919</text>
+  <text x="462" y="128" text-anchor="end" class="mono" font-size="12" fill="#34d399">0.06%</text>
+  <text x="572" y="128" text-anchor="end" class="mono" font-size="12" fill="#cbd5e1">2.83%</text>
+  <text x="688" y="128" text-anchor="end" class="mono" font-size="12" fill="#cbd5e1">155k</text>
+  <text x="818" y="128" text-anchor="end" class="mono" font-size="12" fill="#cbd5e1">76.9k</text>
+
+  <!-- Row 2: Codex -->
+  <text x="42"  y="148" class="mono" font-size="12" fill="#e2e8f0">codex</text>
+  <text x="248" y="148" text-anchor="end" class="mono" font-size="12" fill="#cbd5e1">138</text>
+  <text x="358" y="148" text-anchor="end" class="mono" font-size="12" fill="#cbd5e1">6,023</text>
+  <text x="462" y="148" text-anchor="end" class="mono" font-size="12" fill="#34d399">0.00%</text>
+  <text x="572" y="148" text-anchor="end" class="mono" font-size="12" fill="#cbd5e1">0.93%</text>
+  <text x="688" y="148" text-anchor="end" class="mono" font-size="12" fill="#cbd5e1">120k</text>
+  <text x="818" y="148" text-anchor="end" class="mono" font-size="12" fill="#fbbf24">128.6k</text>
+
+  <!-- Row 3: Antigravity -->
+  <text x="42"  y="168" class="mono" font-size="12" fill="#e2e8f0">antigravity</text>
+  <text x="248" y="168" text-anchor="end" class="mono" font-size="12" fill="#cbd5e1">3</text>
+  <text x="358" y="168" text-anchor="end" class="mono" font-size="12" fill="#cbd5e1">207</text>
+  <text x="462" y="168" text-anchor="end" class="mono" font-size="12" fill="#34d399">0.00%</text>
+  <text x="572" y="168" text-anchor="end" class="mono" font-size="12" fill="#cbd5e1">0.97%</text>
+  <text x="688" y="168" text-anchor="end" class="mono" font-size="12" fill="#cbd5e1">175k</text>
+  <text x="818" y="168" text-anchor="end" class="mono" font-size="12" fill="#cbd5e1">98.7k</text>
+
+  <line x1="40" y1="177" x2="820" y2="177" stroke="#334155" stroke-width="1"/>
+
+  <!-- Row 4: Overall -->
+  <text x="42"  y="194" class="mono" font-size="12" font-weight="700" fill="#ffffff">Overall</text>
+  <text x="248" y="194" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#ffffff">355</text>
+  <text x="358" y="194" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#ffffff">13,149</text>
+  <text x="462" y="194" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#34d399">0.03%</text>
+  <text x="572" y="194" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#ffffff">1.93%</text>
+  <text x="688" y="194" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#ffffff">133k</text>
+  <text x="818" y="194" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#ffffff">100.1k</text>
+
+  <!-- Top Findings Box -->
+  <rect x="24" y="212" width="812" height="118" rx="8" fill="#1e293b" stroke="#334155" stroke-width="1"/>
+  <text x="42" y="232" class="sans" font-size="10.5" font-weight="700" fill="#94a3b8" letter-spacing="0.8">TOP FINDINGS (SAME STRUCTURED DATA SENT TO YOUR AGENT VIA --json)</text>
+
+  <!-- Finding 1 -->
+  <rect x="42" y="243" width="42" height="18" rx="4" fill="#78350f"/>
+  <text x="63" y="255" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#fbbf24">MED</text>
+  <text x="94" y="256" class="sans" font-size="12" font-weight="600" fill="#f8fafc">Large main-thread cold starts · claude-code · 67,796 vs 45,000 tokens (204 obs)</text>
+  <text x="42" y="274" class="mono" font-size="10.5" fill="#94a3b8">Verify: harness-doctor delta --at 2026-12-04 --days 7 --providers claude-code --metric main_cold_start_avg_context_tokens</text>
+
+  <!-- Finding 2 -->
+  <rect x="42" y="287" width="42" height="18" rx="4" fill="#78350f"/>
+  <text x="63" y="299" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#fbbf24">MED</text>
+  <text x="94" y="300" class="sans" font-size="12" font-weight="600" fill="#f8fafc">High cache reads per tool · codex · 128,571 vs 100,000 tokens/tool (6,023 obs)</text>
+  <text x="42" y="318" class="mono" font-size="10.5" fill="#94a3b8">Verify: harness-doctor delta --at 2026-12-04 --days 7 --providers codex --metric cache_read_per_tool</text>
+
+  <!-- Footer Pills -->
+  <rect x="24"  y="344" width="193" height="28" rx="6" fill="#172554" stroke="#2563eb" stroke-width="1"/>
+  <text x="120.5" y="362" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#93c5fd">3.78s scan (7.1x faster)</text>
+
+  <rect x="230" y="344" width="193" height="28" rx="6" fill="#172554" stroke="#2563eb" stroke-width="1"/>
+  <text x="326.5" y="362" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#93c5fd">6,002 B compact agent JSON</text>
+
+  <rect x="436" y="344" width="193" height="28" rx="6" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="532.5" y="362" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#6ee7b7">0 network calls (AST gate)</text>
+
+  <rect x="642" y="344" width="194" height="28" rx="6" fill="#064e3b" stroke="#10b981" stroke-width="1"/>
+  <text x="739" y="362" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#6ee7b7">0 files written by default</text>
+</svg>
