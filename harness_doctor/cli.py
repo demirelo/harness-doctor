@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import time
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -19,9 +20,12 @@ from .findings import Finding, compact_json, diagnose_snapshot, top_threads
 from .inventory import cold_start_inventory
 from .metrics import build_snapshot
 from .models import CollectedData
-from .privacy import SaltError, SnapshotTargetError, run_salt, write_html_report, write_snapshot, write_thresholds
+from .privacy import (
+    LocalLabels, SaltError, SnapshotTargetError, run_salt, write_html_report, write_snapshot, write_thresholds,
+)
 from .report_html import render_delta_html, render_doctor_html
 from .thresholds import (
+    COLD_P50,
     apply_overrides,
     calibrate_profile,
     default_thresholds_path,
@@ -94,6 +98,9 @@ def _parser(json_requested: bool) -> Parser:
                              help="Select from claude-code, codex, antigravity")
         command.add_argument("--json", action="store_true", help="Output JSON")
     for command in (doctor, sessions):
+        privacy = command.add_mutually_exclusive_group()
+        privacy.add_argument("--reveal", action="store_true", help="Show local project, transcript, MCP, and skill labels")
+        privacy.add_argument("--redact", action="store_true", help="Redact private labels even in a terminal")
         command.add_argument("--window", default="24h", help="Window length in minutes, hours, days, or weeks")
         command.add_argument("--until", metavar="ISO_DATE_OR_TIME", help="Exclusive end, in local time if no offset")
     return parser
@@ -126,9 +133,9 @@ def _bounds(label: str, until: str | None) -> tuple[float, float]:
     return start, end
 
 
-def _collect(providers: list[str], salt: str, *windows: Window) -> list[CollectedData]:
+def _collect(providers: list[str], salt: str, *windows: Window, labels: LocalLabels | None = None) -> list[CollectedData]:
     results = [CollectedData() for _ in windows]
-    for adapter in get_adapters(providers, salt):
+    for adapter in get_adapters(providers, salt, labels):
         for data, part in zip(results, adapter.collect_windows(*windows)):
             data.sessions.update(part.sessions)
             data.coverage.update(part.coverage)
@@ -208,9 +215,13 @@ def _inventory_count(item: dict) -> str:
     detail = []
     if "description_tokens_estimate" in item:
         detail.append(f"description tokens ~{_format(item['description_tokens_estimate'])}")
-    if usage := item.get("usage"):
+        if item.get("avg_description_tokens_estimate") is not None:
+            detail.append(f"~{_format(item['avg_description_tokens_estimate'])} tokens/skill")
+    if (usage := item.get("usage")) and usage["status"] != "short_window":
         detail.append("usage unknown" if usage["status"] == "unknown" else
                       f"{_format(usage['count'])} with no calls observed")
+    if names := item.get("names"):
+        detail.append(", ".join(names))
     return f"{count} ({', '.join(detail)})" if detail else count
 
 
@@ -241,7 +252,7 @@ def _doctor_text(
         _coverage_text(report, color=color)
     table_head = (
         f"{'Provider':<14} {'Threads':>7} {'Completed':>10} {'Friction':>9} "
-        f"{'Agent/Env':>10} {'AvgCtx':>10} {'MainCold':>9} {'CacheR/Tool':>12}"
+        f"{'Agent/Env':>10} {'AvgCtx':>10} {'MainCold':>9} {'ColdP50':>10} {'CacheR/Tool':>12}"
     )
     print(_paint(table_head, "bold", color=color))
     print(_paint(_rule(len(table_head)), "dim", color=color))
@@ -250,8 +261,15 @@ def _doctor_text(
                 f"{_format(row['friction_rate'], 'friction_rate'):>9} "
                 f"{_format(row['agent_or_env_rate'], 'agent_or_env_rate'):>10} "
                 f"{_format(row['avg_context_tokens'], 'avg_context_tokens'):>10} {row['main_cold_start_count']:>9,} "
+                f"{_format(row[COLD_P50], COLD_P50):>10} "
                 f"{_format(row['cache_read_per_tool'], 'cache_read_per_tool'):>12}")
         print(_paint(line, "bold", color=color) if provider == "Overall" else line)
+    for provider, groups in report["cold_start_breakdown"].items():
+        for key in ("model", "project"):
+            if entries := groups[f"by_{key}"]:
+                pairs = ", ".join(f"{row[key]} ({row['count']}, p50 {_format(row['p50_context_tokens'], COLD_P50)}, "
+                                  f"mean {_format(row['avg_context_tokens'], COLD_P50)})" for row in entries)
+                print(f"  {provider} cold starts by {key} · {pairs}")
     cons_block = consumption or report.get("consumption_analysis") or evaluate_consumption(report, None)
     active_cons = [(p, crow) for p, crow in cons_block["by_provider"].items()
                    if report["by_provider"][p].get("turns") or crow.get("quota")]
@@ -284,7 +302,7 @@ def _doctor_text(
         observed, threshold = (_format(value, display_field) for value in (finding.observed, finding.threshold))
         badge = _paint(f"[{severity}]", *sev_style, color=color)
         title = _paint(finding.title, "bold", color=color)
-        src_tag = f" [{finding.threshold_intent}]" if finding.threshold_source == "user" else ""
+        src_tag = f" [{finding.threshold_intent}]" if finding.threshold_source != "default" else ""
         print(f"  {badge} {title} · {finding.provider} · {observed} vs {threshold}{unit}"
               f" ({finding.denominator:,} {'observation' if finding.denominator == 1 else 'observations'}){src_tag}")
         for culprit in finding.culprits:
@@ -300,8 +318,8 @@ def _doctor_text(
         print(f"    {_paint('Note:', 'dim', color=color)} {finding.evidence_note}")
         if finding.deletion_safety_check:
             print(f"    {_paint('Safety:', 'yellow', color=color)} {finding.deletion_safety_check}")
-        print(f"    {_paint('Verify:', 'dim', color=color)} {finding.verify.command}"
-              f"  ·  Earliest UTC date {finding.verify.earliest_date}")
+        when = f"  ·  Earliest UTC date {finding.verify.earliest_date}" if finding.verify.earliest_date else ""
+        print(f"    {_paint('Verify:', 'dim', color=color)} {finding.verify.command}{when}")
     if threads:
         print(f"\n{_paint('Top threads', 'bold', 'cyan', color=color)}")
         model_w = max([min(28, len(row["model"])) for row in threads] + [12])
@@ -316,15 +334,22 @@ def _doctor_text(
             print(f"  {row['provider']:<12} {(row['utc_date'] or 'n/a'):<10} {row['session_hash']:<15} "
                   f"{model:<{model_w}} {row['kind']:<8} {row['turns']:>6,} {row['size_mb']:>6,.2f} MB "
                   f"{trigger:<26} {row['top_category'] or 'n/a'}")
+    if report.get("local_sessions"):
+        print(f"\n{_paint('Local threads', 'bold', 'cyan', color=color)}")
+        for row in report["local_sessions"]:
+            print(f"  {row['provider']}  {row['session_hash']}  {_local_thread_text(row)}")
     inventory = report["cold_start_inventory"]
-    print(f"\n{_paint('Cold-start inventory', 'bold', 'cyan', color=color)} (user-level only, excludes {inventory['excluded']})")
+    print(f"\n{_paint('Cold-start inventory', 'bold', 'cyan', color=color)} ({inventory['scope']})")
     print(f"  {'Shared skills':<13}  {_inventory_count(inventory['shared_skills'])}")
     for provider, inv in inventory["by_provider"].items():
         rules = inv["rules"]
+        plugins = f" · Plugin skills {_inventory_count(inv['plugin_skills'])}" if "plugin_skills" in inv else ""
         print(f"  {provider:<13}  Rules {_inventory_count(rules)} ({_format(rules['lines'])} lines,"
               f" ~{_format(rules['tokens_estimate'])} tokens,"
               f" {_format(rules['lines_over_budget'])} lines over budget)"
-              f" · MCP {_inventory_count(inv['mcp'])} · Skills {_inventory_count(inv['skills'])}"
+              f" · MCP configured {_inventory_count(inv['mcp'])}"
+              f" · MCP observed {_inventory_count(inv['mcp']['observed_in_window'])}"
+              f" · User skills {_inventory_count(inv['skills'])}{plugins}"
               f" · Hooks {_inventory_count(inv['hooks'])}")
     if expanded:
         attribution = report["error_attribution"]
@@ -332,10 +357,11 @@ def _doctor_text(
         print(f"\n{_paint('Error attribution', 'bold', 'cyan', color=color)}")
         print(f"  Tool error rate {_format(row['tool_error_rate'], 'tool_error_rate')} · "
               f"{row['friction_errors']:,} harness · {row['agent_or_env_errors']:,} agent/environment · "
-              f"{row['work_external_errors']:,} work/external · {row['api_errors']:,} standalone API errors")
+              f"{row['work_external_errors']:,} work/external · {row['api_errors']:,} standalone API errors"
+              f" · {row['hook_denials']:,} hook denials")
         for key, title in (("by_category", "Tool errors by category"), ("friction_by_category", "Friction by category"),
-                           ("by_tool", "Tool errors by tool")):
-            pairs = ", ".join(f"{name} {count}" for name, count in attribution[key].items()) or "none"
+                           ("top_block_reasons", "Top block reasons"), ("by_tool", "Tool errors by tool")):
+            pairs = ", ".join(f"{name} ({count})" for name, count in attribution[key].items()) or "none"
             print(f"  {title:<24} {pairs}")
         for session in attribution["top_error_sessions"][:5]:
             print(f"  {session['provider']:<13} {session['session_hash']:<15}  {session['tool_errors']:>4} tool errors"
@@ -348,6 +374,12 @@ def _doctor_text(
             print(f"  {_paint('Note:', 'yellow', color=color)} {note}")
     if html_saved:
         print(_paint("Saved private HTML report.", "green", color=color))
+
+
+def _local_thread_text(row: dict) -> str:
+    text = "  ".join(row[key] for key in ("project_label", "transcript_path") if key in row)
+    encoding = sys.stdout.encoding or "utf-8"
+    return text.encode(encoding, errors="backslashreplace").decode(encoding)
 
 
 def _sessions_text(report: dict) -> None:
@@ -365,6 +397,8 @@ def _sessions_text(report: dict) -> None:
               f"{_format(row['avg_context_tokens'], 'avg_context_tokens'):>11}  {share:>10}  {friction:>8}  "
               f"{row['tool_errors']:>6}  {row['transcript_bytes'] / 1_000_000:>7.2f}  {age:>7}"
               f"  {row['window_source']:<13}  {next(iter(row['error_categories']), 'n/a')}")
+        if local := _local_thread_text(row):
+            print(f"  {local}")
 
 
 def _delta_text(report: dict) -> None:
@@ -383,6 +417,11 @@ def _delta_text(report: dict) -> None:
         print(_paint("Warning: the after window is still open.", "yellow", color=color))
     for side, step in report["recovery"].items():
         print(f"{side.capitalize()} window. {step}")
+    primary = report["primary_metric"]
+    if primary:
+        print(f"Primary intervention metric {primary}")
+    if report["at_mode"]:
+        print("Exploratory shifts across 7-day windows can reflect normal changes in workload with the same configuration.")
     metric_width = max(len(metric.name) for metric in METRICS) + 2
     for title, rows in (("Overall", report["overall"]), *report["by_provider"].items()):
         print(f"\n{_paint(title, 'bold', 'cyan', color=color)}")
@@ -425,6 +464,67 @@ def _delta(args) -> dict:
         return compute_delta(before, after, metric=args.metric, providers=selected)
     except (OSError, ValueError, UnicodeError, OverflowError, RecursionError):
         raise UsageError("Cannot read the comparison. Use two valid schema 0.2 or 0.3 snapshots.") from None
+
+
+def _local_row(row: dict, labels: LocalLabels) -> dict:
+    result = {**row, **labels.sessions.get(row["session_hash"], {})}
+    if project := labels.projects.get(row["project_hash"]):
+        result["project_label"] = project
+    return result
+
+
+def _local_inventory(inventory: dict, labels: LocalLabels) -> dict:
+    def add_names(row: dict, names: list[str]) -> dict:
+        return {**row, "names": names} if names else row
+
+    groups = {}
+    for provider, row in inventory["by_provider"].items():
+        names = labels.inventory[provider]
+        group = {key: add_names(item, names.get(key, [])) for key, item in row.items()}
+        group["mcp"] = {**group["mcp"], "observed_in_window": add_names(
+            group["mcp"]["observed_in_window"], names["observed_in_window"],
+        )}
+        groups[provider] = group
+    return {**inventory, "by_provider": groups,
+            "shared_skills": add_names(inventory["shared_skills"], labels.inventory["shared"]["skills"])}
+
+
+def _local_doctor(report: dict, findings: list[Finding], labels: LocalLabels) -> tuple[dict, list[Finding]]:
+    sessions = [_local_row(row, labels) for row in report["sessions"]]
+    sessions_by_hash = {row["session_hash"]: row for row in sessions}
+    visible = [sessions_by_hash[row["session_hash"]] for row in report["top_threads"]]
+    if not visible:
+        visible = sorted(sessions, key=lambda row: row["first_seen_ts"] or 0, reverse=True)[:3]
+    local_sessions = [
+        {key: row[key] for key in ("provider", "session_hash", "project_label", "transcript_path") if key in row}
+        for row in visible
+    ]
+    breakdown = {
+        provider: {**groups, "by_project": [
+            {**row, "project": labels.projects.get(row["project"], row["project"])}
+            for row in groups["by_project"]
+        ]} for provider, groups in report["cold_start_breakdown"].items()
+    }
+    shown = []
+    for finding in findings:
+        culprits = [
+            {**row, "project": labels.projects.get(row["project"], row["project"])} if "project" in row else row
+            for row in finding.culprits
+        ]
+        shown.append(replace(finding, culprits=culprits))
+    attribution = report["error_attribution"]
+    by_tool = {}
+    for name, count in attribution["by_tool"].items():
+        display = labels.servers.get(name, name)
+        if display in attribution["by_tool"]:
+            display = name
+        by_tool[display] = by_tool.get(display, 0) + count
+    return {
+        **report, "privacy": {**report["privacy"], "mode": "local_labels", "contains_raw_paths": bool(sessions)},
+        "sessions": sessions, "local_sessions": local_sessions, "findings": [finding.as_dict() for finding in shown],
+        "cold_start_inventory": _local_inventory(report["cold_start_inventory"], labels),
+        "cold_start_breakdown": breakdown, "error_attribution": {**attribution, "by_tool": by_tool},
+    }, shown
 
 
 def _run(args) -> int:
@@ -478,7 +578,9 @@ def _run(args) -> int:
         except ValueError as error:
             raise UsageError(str(error)) from None
     salt = run_salt(persist=save is not None)
-    data, = _collect(providers, salt, Window(start, end))
+    reveal = args.reveal or not (args.json or args.redact) and sys.stdout.isatty()
+    labels = LocalLabels(salt) if reveal else None
+    data, = _collect(providers, salt, Window(start, end), labels=labels)
     report = build_snapshot(data, args.window, start, end, providers)
     status = report["coverage_status"]
     report["recovery"] = RECOVERY.get(status)
@@ -488,16 +590,21 @@ def _run(args) -> int:
             row[sort_key] is not None, row[sort_key] or 0, row["turns"],
         ), reverse=True)
         report = {key: report[key] for key in ("schema_version", "window", "coverage_status", "coverage", "recovery")}
-        report.update({"sort": args.sort, "sessions": ranked[:args.limit]})
+        rows = ranked[:args.limit]
+        report.update({"sort": args.sort, "sessions": [_local_row(row, labels) for row in rows] if labels else rows})
         if args.json:
             print(json.dumps(report, allow_nan=False))
         else:
             _sessions_text(report)
     else:
-        report["cold_start_inventory"] = cold_start_inventory(providers, args.max_rule_lines, data, salt)
+        report["cold_start_inventory"] = cold_start_inventory(
+            providers, args.max_rule_lines, data, salt, duration_hours=report["window"]["duration_hours"],
+            cold_p50={provider: row[COLD_P50] for provider, row in report["by_provider"].items()}, labels=labels,
+        )
         thresholds_saved = False
         if args.calibrate:
             profile, cal_notes = calibrate_profile(report, profile)
+            report["calibration_notes"] = cal_notes
         if overrides:
             profile = apply_overrides(profile, overrides)
         if args.calibrate or overrides:
@@ -522,6 +629,8 @@ def _run(args) -> int:
                 ),
                 Path(args.html).expanduser(),
             )
+        if labels is not None:
+            report, findings = _local_doctor(report, findings, labels)
         if args.json and args.full:
             print(json.dumps(report, allow_nan=False))
         elif args.json:

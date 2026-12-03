@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -192,9 +192,9 @@ class PrivacyTests(unittest.TestCase):
             self.assertNotIn(canary, combined)
         report = json.loads(output[7])
         self.assertEqual(set(report["error_attribution"]), {
-            "by_category", "by_tool", "by_bucket", "friction_by_category", "top_error_sessions",
+            "by_category", "by_tool", "by_bucket", "friction_by_category", "top_error_sessions", "top_block_reasons",
         })
-        self.assertEqual(report["cold_start_inventory"]["scope"], "user-level only")
+        self.assertEqual(report["cold_start_inventory"]["scope"], "user + plugins")
         for counts in report["cold_start_inventory"]["by_provider"].values():
             self.assertEqual([counts[key]["count"] for key in ("mcp", "skills", "hooks", "rules")], [1, 1, 1, 1])
             self.assertEqual(counts["rules"]["lines"], 1)
@@ -418,10 +418,13 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(inventory["shared_skills"]["count"], 1)
         self.assertEqual(inventory["shared_skills"]["description_tokens_estimate"], len("One part and more") // 4)
         self.assertEqual(inventory["shared_skills"]["usage"], {"status": "unknown", "count": None})
-        self.assertEqual(inventory["excluded"], "~/.claude/plugins")
+        self.assertEqual(inventory["scope"], "user + plugins")
         claude = inventory["by_provider"]["claude-code"]
         self.assertEqual((claude["skills"]["count"], claude["skills"]["description_tokens_estimate"]), (1, 3))
-        self.assertEqual(claude["skills"]["usage"], {"status": "no_calls_observed", "count": 0})
+        self.assertEqual(claude["skills"]["usage"], {"status": "short_window", "count": None})
+        long_window = json.loads(self.run_cli("doctor", "--json", "--window", "7d").stdout)
+        self.assertEqual(long_window["inventory"]["by_provider"]["claude-code"]["skills"]["usage"],
+                         {"status": "no_calls_observed", "count": 0})
         self.assertEqual(claude["mcp"]["usage"], {"status": "no_calls_observed", "count": 1})
         codex = inventory["by_provider"]["codex"]
         self.assertEqual((codex["mcp"]["status"], codex["mcp"]["count"]), ("unknown", None))
@@ -481,7 +484,8 @@ class PrivacyTests(unittest.TestCase):
                                      "payload": {"type": "custom_tool_call", "name": "js",
                                                  "input": "await tools[dynamicName]()"}}) + "\n")
         mcp = json.loads(self.run_cli(*args).stdout)["inventory"]["by_provider"]["codex"]["mcp"]
-        self.assertEqual(mcp, {"count": 6, "status": "known", "usage": {"status": "unknown", "count": None}})
+        self.assertEqual(mcp, {"count": 6, "status": "known", "usage": {"status": "unknown", "count": None},
+                               "observed_in_window": {"count": 5, "status": "known"}})
 
     def test_antigravity_prefers_dedicated_configuration_and_falls_back_for_empty_file(self):
         def hooks(event, count):
@@ -593,7 +597,7 @@ class PrivacyTests(unittest.TestCase):
         content = target.read_text(encoding="utf-8")
         report = json.loads(content)
         self.assertEqual(report["schema_version"], "0.3")
-        self.assertEqual(report["metric_definitions_version"], "2")
+        self.assertEqual(report["metric_definitions_version"], "3")
         self.assertEqual(len(report["sessions"]), 303)
         self.assertGreater(len(content.encode("utf-8")), 8000)
         self.assertEqual(self.run_cli("delta", str(target), str(target), "--json").returncode, 0)
@@ -611,23 +615,22 @@ class PrivacyTests(unittest.TestCase):
             "type": "assistant", "timestamp": self.timestamp, "sessionId": "private-thread",
             "message": {"model": "claude-opus-5-5", "usage": {"input_tokens": 53_492}},
         }])
-        args = ("doctor", "--providers", "claude-code")
+        args = ("doctor", "--providers", "claude-code", "--set", "cold_start=45000:target")
         terminal = self.run_cli(*args)
         report = json.loads(self.run_cli(*args, "--json").stdout)
         lines = terminal.stdout.splitlines()
         self.assertEqual(terminal.returncode, 0)
         self.assertTrue(lines[0].startswith(f"HARNESS DOCTOR {VERSION}"))
         self.assertIn("MainCold", lines[1])
+        self.assertIn("ColdP50", lines[1])
         self.assertIn("53,492 vs 45,000 tokens", terminal.stdout)
         finding, = report["findings"]
         self.assertIn(finding["evidence_note"], terminal.stdout)
         self.assertNotIn("deletion_safety_check", finding)
         verify = finding["verify"]
-        split = date.fromisoformat(verify["command"].split()[3])
-        self.assertEqual(split, datetime.now(timezone.utc).date() + timedelta(days=1))
-        self.assertEqual(date.fromisoformat(verify["earliest_date"]), split + timedelta(days=7))
+        self.assertEqual(verify["command"], "harness-doctor doctor --window 1h --providers claude-code")
+        self.assertIsNone(verify["earliest_date"])
         self.assertIn(verify["command"], terminal.stdout)
-        self.assertIn(verify["earliest_date"], terminal.stdout)
         self.assertTrue(finding["levers"][0]["reversible"])
         self.assertNotIn("Roots ", terminal.stdout)
 
@@ -645,7 +648,7 @@ class PrivacyTests(unittest.TestCase):
         ])
         doctor = self.run_cli("doctor", "--providers", "codex")
         row = next(line for line in doctor.stdout.splitlines() if line.startswith("codex "))
-        self.assertEqual(row.split(), ["codex", "1", "1", "0.00%", "100.00%", "154,984", "1", "0"])
+        self.assertEqual(row.split(), ["codex", "1", "1", "0.00%", "100.00%", "154,984", "1", "154,983", "0"])
         sessions = self.run_cli("sessions", "--providers", "codex")
         self.assertIn("Window source  Top category", sessions.stdout)
         self.assertRegex(sessions.stdout, r"default +file_not_found")
@@ -757,6 +760,80 @@ class PrivacyTests(unittest.TestCase):
         with patch.dict(os.environ, clean_env, clear=True), patch("sys.stdout", piped):
             self.assertEqual(cli_main(["doctor", "--providers", "codex"]), 0)
         self.assertNotIn("\033[", piped.getvalue())
+
+    def test_local_labels_keep_exports_redacted_and_include_plugin_and_observed_inventory(self):
+        project = self.home / "project-label-fixture"
+        project.mkdir()
+        write_json(project / ".mcp.json", {"mcpServers": {"project-config-server": {"env": {"KEY": "config-secret-canary"}}}})
+        self.claude = self.home / "claude-local"
+        self.env["CLAUDE_CONFIG_DIR"] = str(self.claude)
+        root = self.claude / "plugins" / "test-plugin"
+        write_json(root / ".mcp.json", {"plugin-config-server": {"command": "plugin-command-canary"}})
+        for skill in (root / "skills/plugin-label-fixture/SKILL.md", self.claude / "skills/user-label-fixture/SKILL.md"):
+            skill.parent.mkdir(parents=True)
+            skill.write_text("---\ndescription: " + "x" * 136 + "\n---\nbody-secret-canary\n", encoding="utf-8")
+
+        transcript = self.claude / "projects/transcript-label-fixture.jsonl"
+        write_log(transcript, [{
+            "type": "assistant", "timestamp": self.timestamp, "cwd": str(project),
+            "message": {"usage": {"input_tokens": 50_000}, "content": [
+                {"type": "text", "text": "reply-secret-canary"},
+                {"type": "tool_use", "name": "mcp__observed-label-fixture__search", "id": "mcp",
+                 "input": {"token": "call-secret-canary"}},
+                {"type": "tool_use", "name": "Bash", "id": "bash", "input": {"command": "call-secret-canary"}},
+            ]},
+        }, {
+            "type": "user", "timestamp": self.timestamp + 1, "message": {"content": [
+                {"type": "text", "text": "prompt-secret-canary"},
+                {"type": "tool_result", "tool_use_id": "bash", "is_error": True,
+                 "content": "<tool_use_error>\nA variable in this command can't be checked\nerror-secret-canary"},
+            ]},
+        }])
+        snap, html, profile = [self.temp / name for name in ("export.json", "export.html", "thresholds.json")]
+        args = ("doctor", "--providers", "claude-code", "--errors")
+        reveal = self.run_cli(*args, "--reveal", "--save", str(snap), "--html", str(html),
+                              "--calibrate", "--thresholds", str(profile), "--json")
+        self.assertEqual((reveal.returncode, reveal.stderr), (0, ""))
+        visible = json.loads(reveal.stdout)
+        labels = ("project-label-fixture", "transcript-label-fixture", "observed-label-fixture",
+                  "plugin-label-fixture", "user-label-fixture", "project-config-server", "plugin-config-server")
+        strict_runs = [self.run_cli(*args), self.run_cli(*args, "--json"), self.run_cli(*args, "--redact")]
+        for run in strict_runs:
+            self.assertEqual((run.returncode, run.stderr), (0, ""))
+        exports = "\n".join(path.read_text(encoding="utf-8") for path in (snap, html, profile))
+        strict_output = exports + "\n".join(run.stdout for run in strict_runs)
+        for label in labels:
+            self.assertIn(label, reveal.stdout)
+            self.assertNotIn(label, strict_output)
+        self.assertTrue(visible["local_sessions"][0]["transcript_path"].startswith("~/"))
+        self.assertEqual(visible["local_sessions"][0]["project_label"], "project-label-fixture")
+        inv = visible["inventory"]["by_provider"]["claude-code"]
+        self.assertEqual(inv["mcp"]["count"], 2)
+        self.assertEqual(inv["mcp"]["observed_in_window"]["count"], 1)
+        self.assertEqual(inv["plugin_skills"]["avg_description_tokens_estimate"], 34)
+        self.assertEqual(inv["skills"]["usage"]["status"], "short_window")
+        self.assertEqual(visible["error_attribution"]["top_block_reasons"], {"bash_var_uncheckable": 1})
+        self.assertIn("bash_var_uncheckable", html.read_text(encoding="utf-8"))
+        self.assertNotIn("secret-canary", reveal.stdout + strict_output)
+        self.assertNotIn("plugin-command-canary", reveal.stdout + strict_output)
+        self.assertEqual(json.loads(snap.read_text(encoding="utf-8"))["privacy"]["mode"], "strict")
+        sessions = ("sessions", "--providers", "claude-code")
+        self.assertIn("project-label-fixture", self.run_cli(*sessions, "--json", "--reveal").stdout)
+        self.assertNotIn("project-label-fixture", self.run_cli(*sessions, "--json").stdout)
+        for command in ("doctor", "sessions"):
+            for flags in (("--redact", "--reveal"), ("--reveal-local",)):
+                self.assertEqual(self.run_cli(command, *flags).returncode, 2)
+
+        class Tty(io.StringIO):
+            def isatty(self):
+                return True
+
+        with patch.dict(os.environ, self.env, clear=True):
+            for flags, revealed in (((), True), (("--redact",), False), (("--json",), False)):
+                tty = Tty()
+                with patch("sys.stdout", tty):
+                    self.assertEqual(cli_main([*sessions, *flags]), 0)
+                self.assertEqual("transcript-label-fixture" in tty.getvalue(), revealed)
 
     def test_thresholds_privacy_refuses_unrelated_targets_and_canary_leak(self):
         canaries = self.canary_inputs()

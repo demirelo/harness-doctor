@@ -10,8 +10,12 @@ from pathlib import Path
 from .adapters import ALL_PROVIDER_NAMES
 from .privacy import THRESHOLDS_SCHEMA, state_dir
 
+COLD_P50 = "main_cold_start_p50_context_tokens"
+LEGACY_COLD = "main_cold_start_avg_context_tokens"
+
 METRIC_SPECS = {
-    "main_cold_start_avg_context_tokens": {"default": 45_000.0, "unit": "tokens", "kind": "tokens"},
+    COLD_P50: {"default": 45_000.0, "unit": "tokens", "kind": "tokens"},
+    LEGACY_COLD: {"default": 45_000.0, "unit": "tokens", "kind": "tokens"},
     "cache_read_per_tool": {"default": 100_000.0, "unit": "tokens/tool", "kind": "tokens"},
     "avg_context_tokens": {"default": 250_000.0, "unit": "tokens", "kind": "tokens"},
     "friction_rate": {"default": 0.08, "unit": "rate", "kind": "rate"},
@@ -26,7 +30,8 @@ METRIC_SPECS = {
 }
 
 METRIC_ALIASES = {
-    "cold_start": "main_cold_start_avg_context_tokens",
+    "cold_start": COLD_P50,
+    LEGACY_COLD: COLD_P50,
     "cache_per_tool": "cache_read_per_tool",
     "avg_context": "avg_context_tokens",
     "friction": "friction_rate",
@@ -47,7 +52,7 @@ BASELINE_FIELDS = (
     "turns_per_day",
     "calls_per_day",
     "avg_context_tokens",
-    "main_cold_start_avg_context_tokens",
+    COLD_P50,
     "cache_read_per_tool",
     "friction_rate",
     "agent_or_env_rate",
@@ -88,6 +93,8 @@ def _validate_rule_map(entries: object) -> dict[str, dict]:
         if not _valid_number(value, max_value=ceiling):
             raise ValueError("Invalid threshold numeric value.")
         cleaned[metric] = {"value": float(value), "intent": intent}
+        if rule.get("source") in ("calibrated", "user"):
+            cleaned[metric]["source"] = rule["source"]
     return cleaned
 
 
@@ -150,12 +157,19 @@ def resolve_threshold(profile: dict | None, provider: str, metric: str) -> tuple
     """Resolve effective threshold `(value, source, intent)` for `(provider, metric)`."""
     if profile is not None:
         thresholds = profile["thresholds"]
+        entries = []
         for scope in (thresholds["by_provider"].get(provider, {}), thresholds["global"]):
-            if metric in scope:
-                entry = scope[metric]
-                if entry["intent"] == "disabled" or entry["value"] is None:
-                    return None, "user", "disabled"
-                return float(entry["value"]), "user", entry["intent"]
+            entry = scope.get(metric)
+            if entry is None and metric == COLD_P50:
+                entry = scope.get(LEGACY_COLD)
+            if entry is not None:
+                entries.append(entry)
+        entries.sort(key=lambda entry: entry.get("source") == "calibrated")
+        if entries:
+            entry = entries[0]
+            if entry["intent"] == "disabled" or entry["value"] is None:
+                return None, "user", "disabled"
+            return float(entry["value"]), entry.get("source", "user"), entry["intent"]
     return METRIC_SPECS[metric]["default"], "default", "default"
 
 
@@ -231,7 +245,7 @@ def apply_overrides(profile: dict | None, overrides: list[tuple[str | None, str,
     """Apply parsed threshold overrides onto a profile without discarding existing baselines."""
     updated = _clone_profile(profile)
     for provider, metric, value, intent in overrides:
-        rule = {"value": value, "intent": intent}
+        rule = {"value": value, "intent": intent, "source": "user"}
         if provider is None:
             updated["thresholds"]["global"][metric] = rule
         else:
@@ -239,18 +253,32 @@ def apply_overrides(profile: dict | None, overrides: list[tuple[str | None, str,
     return updated
 
 
-def _extract_baseline(summary: dict, cons_summary: dict) -> dict[str, float]:
+def _extract_baseline(summary: dict, cons_summary: dict, daily: dict) -> dict[str, float]:
     merged = {**summary, **cons_summary}
-    return {
-        field: round(float(merged[field]), 6)
-        for field in BASELINE_FIELDS
-        if isinstance(merged.get(field), (int, float)) and not isinstance(merged.get(field), bool)
-        and math.isfinite(float(merged[field]))
-    }
+    active = [day for day in daily.values() if day.get("turns", 0) > 0]
+    merged["subagent_turn_share"] = cons_summary.get("subagent_turn_share")
+    if active:
+        for per_day, count in (
+            ("non_cache_tokens_per_day", "non_cache_tokens_sum"), ("tokens_per_day", "total_tokens_sum"),
+            ("turns_per_day", "turns"), ("calls_per_day", "completed_tool_calls"),
+            ("cache_read_tokens_per_day", "cache_read_sum"),
+        ):
+            merged[per_day] = sum(day.get(count, 0) for day in active) / len(active)
+        turns = sum(day["turns"] for day in active)
+        merged.update({
+            "active_day_max_non_cache": max(day.get("non_cache_tokens_sum", 0) for day in active),
+            "active_day_max_total": max(day.get("total_tokens_sum", 0) for day in active),
+            "subagent_turn_share": sum(day.get("subagent_turns", 0) for day in active) / turns,
+            "compaction_rate": sum(day.get("compactions", 0) for day in active) / turns,
+        })
+    fields = (*BASELINE_FIELDS, "active_day_max_non_cache", "active_day_max_total",
+              "subagent_turn_share", "compaction_rate")
+    return {field: round(float(merged[field]), 6) for field in fields
+            if _valid_number(merged.get(field), allow_zero=True)}
 
 
 def calibrate_profile(snapshot: dict, existing: dict | None = None) -> tuple[dict, list[str]]:
-    """Record personal baseline rates and guardrail thresholds from a scanned snapshot."""
+    """Record active-day baselines and cap automatic guardrails at built-in defaults."""
     profile = _clone_profile(existing)
     win = snapshot["window"]
     profile["calibrated_window"] = {
@@ -260,51 +288,44 @@ def calibrate_profile(snapshot: dict, existing: dict | None = None) -> tuple[dic
         "until_utc": win["until_utc"],
     }
     consumption = snapshot.get("consumption", {})
-    profile["baseline"]["overall"] = _extract_baseline(snapshot["overall"], consumption.get("overall", {}))
-    notes: list[str] = []
+    daily = snapshot.get("daily", {})
+    profile["baseline"]["overall"] = _extract_baseline(
+        snapshot["overall"], consumption.get("overall", {}), daily.get("overall", {}),
+    )
+    notes = []
     if win["duration_hours"] < 120:
-        notes.append(f"Calibrated on a {win['label']} window; 7d gives a steadier baseline across workdays.")
+        notes.append(f"Calibrated on a {win['label']} window. Use 7d to sample more workdays.")
     for provider, row in snapshot["by_provider"].items():
         cons = consumption.get("by_provider", {}).get(provider, {})
         if not (row.get("turns") or row.get("completed_tool_calls")):
             continue
-        profile["baseline"]["by_provider"][provider] = _extract_baseline(row, cons)
-        if row.get("turns", 0) < 20 and row.get("completed_tool_calls", 0) < 20:
-            notes.append(f"{provider}: low volume ({row.get('turns', 0)} turns); keeping default thresholds until >= 20 observations.")
-            continue
+        profile["baseline"]["by_provider"][provider] = _extract_baseline(
+            row, cons, daily.get("by_provider", {}).get(provider, {}),
+        )
+        sufficient = row.get("turns", 0) >= 20 or row.get("completed_tool_calls", 0) >= 20
+        if not sufficient:
+            notes.append(f"{provider} has low volume. Calibration needs at least 20 turns or completed calls to tighten guardrails.")
         rules = profile["thresholds"]["by_provider"].setdefault(provider, {})
-        for metric in ("main_cold_start_avg_context_tokens", "cache_read_per_tool", "avg_context_tokens"):
+        for metric in (COLD_P50, "cache_read_per_tool", "avg_context_tokens",
+                       "friction_rate", "agent_or_env_rate", "strained_thread_rate"):
+            existing_rule = rules.get(metric) or (rules.get(LEGACY_COLD, {}) if metric == COLD_P50 else {})
+            if existing_rule.get("intent") in ("target", "disabled") or existing_rule.get("source") == "user":
+                continue
             observed = row.get(metric)
-            if not isinstance(observed, (int, float)) or observed <= 0:
+            spec = METRIC_SPECS[metric]
+            if not _valid_number(observed, allow_zero=spec["kind"] == "rate"):
                 continue
-            default = METRIC_SPECS[metric]["default"]
+            default = spec["default"]
             if observed > default:
-                notes.append(
-                    f"{provider}.{metric} ({round(observed):,}) is above built-in reference ({round(default):,}); "
-                    f"use --set {provider}.{metric}=<target>:target to tighten it."
-                )
-            if rules.get(metric, {}).get("intent") in ("target", "disabled"):
-                continue
-            rules[metric] = {"value": float(round(observed * 1.25)), "intent": "guardrail"}
-        for metric in ("friction_rate", "agent_or_env_rate", "strained_thread_rate"):
-            observed = row.get(metric)
-            if not isinstance(observed, (int, float)) or observed < 0:
-                continue
-            default = METRIC_SPECS[metric]["default"]
-            if observed > default:
-                notes.append(
-                    f"{provider}.{metric} ({observed:.2%}) is above built-in reference ({default:.2%}); "
-                    f"use --set {provider}.{metric}=<target>:target to tighten it."
-                )
-            if rules.get(metric, {}).get("intent") in ("target", "disabled"):
-                continue
-            guard = min(0.50, max(observed * 1.5, observed + 0.015))
-            if observed < default:
-                guard = min(guard, default)
-            rules[metric] = {"value": round(guard, 4), "intent": "guardrail"}
-    global_rules = profile["thresholds"]["global"]
-    for metric in ("quota_pace_ratio", "burn_vs_baseline_ratio"):
-        global_rules.setdefault(metric, {"value": METRIC_SPECS[metric]["default"], "intent": "guardrail"})
+                reference = f"{default:.2%}" if spec["kind"] == "rate" else f"{default:,.0f}"
+                notes.append(f"{provider}.{metric} exceeds the built-in guardrail of {reference}. "
+                             f"To accept this level, use --set {provider}.{metric}={observed:g}:guardrail.")
+            if spec["kind"] == "rate":
+                guard = round(min(.50, max(observed * 1.5, observed + .015)), 4)
+            else:
+                guard = max(1, round(observed * 1.25))
+            rules[metric] = {"value": min(default, guard) if sufficient else default,
+                             "intent": "guardrail", "source": "calibrated"}
     return profile, notes
 
 
@@ -342,7 +363,11 @@ def evaluate_consumption(snapshot: dict, profile: dict | None) -> dict:
         volume_ratio = max(vol_ratios) if vol_ratios else None
 
         quota = cons.get("quota")
-        quota_pace = quota.get("max_pace_ratio") if quota else None
+        slots = list((quota or {}).get("slots", {}).values())
+        if quota and not slots:
+            slots = [{"used_percent": quota.get("max_used_percent"), "pace_ratio": quota.get("max_pace_ratio")}]
+        quota_pace = max((slot["pace_ratio"] for slot in slots if (slot.get("used_percent") or 0) >= 15
+                          and slot.get("pace_ratio") is not None), default=None)
         quota_used = quota.get("max_used_percent") if quota else None
         limit_hits = quota.get("limit_hits", 0) if quota else 0
 
@@ -351,53 +376,63 @@ def evaluate_consumption(snapshot: dict, profile: dict | None) -> dict:
         daily_nc_thr, _, _ = resolve_threshold(profile, provider, "daily_non_cache_tokens")
         daily_tot_thr, _, _ = resolve_threshold(profile, provider, "daily_total_tokens")
 
-        active_sample = (row.get("turns", 0) + row.get("completed_tool_calls", 0)) >= 10
+        active_sample = (row.get("turns", 0) + row.get("completed_tool_calls", 0)) >= (1 if burn_src == "user" else 10)
+        burn_alerts = [
+            current / base[mean] for current, ratio, mean, peak in (
+                (non_cache_day, nc_ratio, "non_cache_tokens_per_day", "active_day_max_non_cache"),
+                (total_day, tot_ratio, "tokens_per_day", "active_day_max_total"),
+            )
+            if active_sample and burn_thr is not None and ratio is not None and current / base[mean] > burn_thr
+            and (peak not in base or current > base[peak])
+        ]
+        alert_burn = max(burn_alerts, default=None)
+        pace_alert = pace_thr is not None and quota_pace is not None and quota_pace >= pace_thr
         budget_breach = bool(
             limit_hits
             or (quota_used is not None and quota_used >= 95.0)
             or (daily_nc_thr is not None and non_cache_day is not None and non_cache_day >= daily_nc_thr)
             or (daily_tot_thr is not None and total_day is not None and total_day >= daily_tot_thr)
-            or (pace_intent == "target" and pace_thr is not None and quota_pace is not None and quota_pace >= pace_thr)
-            or (burn_intent == "target" and active_sample and burn_thr is not None and burn_ratio is not None and burn_ratio >= burn_thr)
+            or (pace_intent == "target" and pace_alert)
+            or (burn_intent == "target" and alert_burn is not None)
         )
-        fast = budget_breach or bool(
-            (pace_thr is not None and quota_pace is not None and quota_pace >= pace_thr)
-            or (quota_used is not None and quota_used >= 80.0)
-            or (active_sample and burn_thr is not None and burn_ratio is not None and burn_ratio >= burn_thr)
-        )
+        fast = budget_breach or pace_alert or (quota_used is not None and quota_used >= 80.0) or alert_burn is not None
         status = "budget_exceeded" if budget_breach else "fast" if fast else "normal"
 
         drivers: list[str] = []
         root_cause: str | None = None
-        if status != "normal":
-            cold_thr, _, _ = resolve_threshold(profile, provider, "main_cold_start_avg_context_tokens")
+        stable_unit_burn = volume_ratio is not None and burn_ratio is not None and burn_ratio <= volume_ratio * 1.05
+        if status != "normal" and stable_unit_burn:
+            root_cause = "workload_driven"
+        elif status != "normal":
+            cold_thr, _, _ = resolve_threshold(profile, provider, COLD_P50)
             cache_thr, _, _ = resolve_threshold(profile, provider, "cache_read_per_tool")
             ctx_thr, _, _ = resolve_threshold(profile, provider, "avg_context_tokens")
             fric_thr, _, _ = resolve_threshold(profile, provider, "friction_rate")
             env_thr, _, _ = resolve_threshold(profile, provider, "agent_or_env_rate")
 
-            obs_cold = row.get("main_cold_start_avg_context_tokens")
-            if obs_cold is not None and (
+            obs_cold = row.get(COLD_P50)
+            if row.get("main_cold_start_context_count", 0) >= 1 and obs_cold is not None and (
                 (cold_thr is not None and obs_cold >= cold_thr)
-                or (base.get("main_cold_start_avg_context_tokens") and obs_cold >= base["main_cold_start_avg_context_tokens"] * 1.25)
+                or (base.get(COLD_P50) and obs_cold >= base[COLD_P50] * 1.25)
             ):
                 drivers.append("cold_start_bloat")
 
             obs_cache = row.get("cache_read_per_tool")
             obs_ctx = row.get("avg_context_tokens")
+            compactions = row.get("compactions", 0)
             if (
                 (obs_cache is not None and ((cache_thr is not None and obs_cache >= cache_thr)
                                             or (base.get("cache_read_per_tool") and obs_cache >= base["cache_read_per_tool"] * 1.25)))
                 or (obs_ctx is not None and ((ctx_thr is not None and obs_ctx >= ctx_thr)
                                              or (base.get("avg_context_tokens") and obs_ctx >= base["avg_context_tokens"] * 1.25)))
-                or row.get("compactions", 0) >= 3
+                or compactions >= 3 and compactions / max(row.get("turns", 0), 1) >= .02
             ):
                 drivers.append("context_cache_thrash")
 
             obs_fric = row.get("friction_rate")
             obs_env = row.get("agent_or_env_rate")
             err_total = row.get("friction_errors", 0) + row.get("agent_or_env_errors", 0)
-            if (
+            if err_total >= 3 and row.get("completed_tool_calls", 0) >= 5 and (
                 (fric_thr is not None and obs_fric is not None and obs_fric >= fric_thr)
                 or (env_thr is not None and obs_env is not None and obs_env >= env_thr)
                 or (err_total >= 5 and (
@@ -408,7 +443,9 @@ def evaluate_consumption(snapshot: dict, profile: dict | None) -> dict:
                 drivers.append("retry_churn")
 
             sub_share = cons.get("subagent_turn_share")
-            if sub_share is not None and sub_share >= 0.45 and row.get("subagent_cold_start_count", 0) >= 10:
+            base_share = base.get("subagent_turn_share")
+            if (base_share is not None and sub_share is not None and sub_share >= .45
+                    and sub_share >= base_share + .15 and row.get("subagent_cold_start_count", 0) >= 10):
                 drivers.append("subagent_fanout")
 
             workload_spike = volume_ratio is not None and volume_ratio >= 1.35
@@ -428,6 +465,8 @@ def evaluate_consumption(snapshot: dict, profile: dict | None) -> dict:
             "non_cache_vs_baseline": nc_ratio,
             "volume_vs_baseline": volume_ratio,
             "pace_threshold": pace_thr,
+            "alert_pace_ratio": quota_pace if pace_alert else None,
+            "alert_burn_ratio": alert_burn,
             "pace_threshold_source": pace_src,
             "burn_threshold": burn_thr,
             "burn_threshold_source": burn_src,

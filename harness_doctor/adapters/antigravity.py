@@ -5,7 +5,7 @@ from pathlib import Path
 
 from ..errors import classify_error, tool_outcome
 from ..models import PendingCall, TurnMetric
-from ..privacy import model_label, tool_label
+from ..privacy import model_label
 from .base import Adapter, extract_text_snippet, mapping, number, objects
 
 
@@ -38,7 +38,7 @@ class AntigravityAdapter(Adapter):
                 session.see_turn(ts)
                 calls = objects(step.get("tool_calls"))
                 for entry in calls:
-                    call = PendingCall(ts, tool_label(entry.get("name"), self.salt))
+                    call = PendingCall(ts, self.call_label(entry.get("name")))
                     pending.append(call)
                     self.see_call(window, session, call, mapping(entry.get("input")).get("skill"))
                 if window.contains(ts):
@@ -56,7 +56,8 @@ class AntigravityAdapter(Adapter):
                 if pending and (failed or kind in result_types and not progress):
                     call = pending.popleft()
                     message = extract_text_snippet(step.get("error") or step.get("content"))
-                    window.complete(session, call, ts, tool_outcome(step, message, call.name, failed=failed))
+                    category = tool_outcome(step, message, call.name, failed=failed)
+                    window.complete(session, call, ts, category, message)
                 elif failed and window.contains(ts):
                     message = extract_text_snippet(step.get("error") or step.get("content"))
                     if kind == "ERROR_MESSAGE" or classify_error(message) == "network_or_api_error":

@@ -9,5 +9,5 @@ ADAPTERS = {adapter.name: adapter for adapter in (ClaudeCodeAdapter, CodexAdapte
 ALL_PROVIDER_NAMES = tuple(ADAPTERS)
 
 
-def get_adapters(providers: list[str], salt: str) -> list[Adapter]:
-    return [ADAPTERS[provider](salt=salt) for provider in providers]
+def get_adapters(providers: list[str], salt: str, labels=None) -> list[Adapter]:
+    return [ADAPTERS[provider](salt=salt, labels=labels) for provider in providers]

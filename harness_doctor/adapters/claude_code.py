@@ -6,7 +6,7 @@ import os
 
 from ..errors import tool_outcome
 from ..models import HookMetric, PendingCall, TurnMetric
-from ..privacy import hook_label, model_label, pseudonymize, tool_label
+from ..privacy import hook_label, model_label, pseudonymize
 from .base import Adapter, config_root, extract_text_snippet, mapping, nonnegative_float, number, objects
 
 
@@ -32,6 +32,8 @@ class ClaudeCodeAdapter(Adapter):
         turns = {}
         calls = {}
         completed = set()
+        carried = set()
+        began = set()
         file_first = None
         for index, (record, ts) in enumerate(records):
             if ts is not None:
@@ -47,11 +49,16 @@ class ClaudeCodeAdapter(Adapter):
                 main.session_hash = self.thread_label(record["sessionId"])
                 main_identity = True
             if record.get("cwd"):
-                session.project_hash = pseudonymize("proj", record["cwd"], self.salt, 10)
+                self.set_project(session, record["cwd"])
 
             kind = record.get("type")
             msg = mapping(record.get("message"))
+            subtype = record.get("subtype")
+            if group not in began and (record.get("isCompactSummary") is True or kind == "summary"
+                                       or kind == "system" and subtype == "compact_boundary"):
+                carried.add(group)
             if kind == "assistant":
+                began.add(group)
                 usage = mapping(msg.get("usage"))
                 incoming = number(usage.get("input_tokens"))
                 cache_read = number(usage.get("cache_read_input_tokens"))
@@ -65,6 +72,9 @@ class ClaudeCodeAdapter(Adapter):
                     turns[key] = TurnMetric(ts, model_label(msg.get("model"), self.salt), incoming,
                                             cache_read, cache_write, outgoing)
                 turn = turns[key]
+                if incoming or cache_read or cache_write or outgoing or tool_blocks:
+                    turn.carried_over |= group in carried
+                    carried.discard(group)
                 if ts is not None:
                     turn.timestamp = min(turn.timestamp, ts) if turn.timestamp is not None else ts
                 if incoming + cache_read + cache_write > turn.context_tokens:
@@ -76,7 +86,7 @@ class ClaudeCodeAdapter(Adapter):
                     call_id = str(block.get("id") or "") or f"line-{index}-{offset}"
                     if call_id not in calls and call_id not in completed:
                         turn.tool_call_count += 1
-                        call = PendingCall(ts, tool_label(block.get("name"), self.salt))
+                        call = PendingCall(ts, self.call_label(block.get("name")))
                         calls[call_id] = session, call
                         self.see_call(window, session, call, mapping(block.get("input")).get("skill"))
                     elif call_id in calls and calls[call_id][1].timestamp is None and ts is not None:
@@ -93,10 +103,10 @@ class ClaudeCodeAdapter(Adapter):
                     owner, call = calls.pop(call_id, (session, PendingCall(None, "unknown")))
                     if call_id:
                         completed.add(call_id)
-                    category = tool_outcome(block, extract_text_snippet(block.get("content")), call.name)
-                    window.complete(owner, call, ts, category)
+                    message = extract_text_snippet(block.get("content"))
+                    category = tool_outcome(block, message, call.name)
+                    window.complete(owner, call, ts, category, message)
             elif window.contains(ts):
-                subtype = record.get("subtype")
                 if kind == "system" and subtype == "api_error":
                     session.api_errors.append(ts)
                 elif kind == "system" and subtype in ("compact_boundary", "microcompact_boundary"):

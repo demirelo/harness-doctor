@@ -1,6 +1,7 @@
 """Normalized events. Adapters keep raw log text out of these records."""
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 
 @dataclass(slots=True)
@@ -14,6 +15,7 @@ class TurnMetric:
     tool_call_count: int = 0
     is_cold_start: bool = False
     declared_window: int = 0
+    carried_over: bool = False
 
     @property
     def context_tokens(self) -> int:
@@ -35,6 +37,7 @@ class ToolMetric:
     duration_ms: float | None
     error_category: str | None
     started_at: float | None = None
+    block_reason: str | None = None
 
     @property
     def is_error(self) -> bool:
@@ -91,6 +94,7 @@ class Session:
     usage: list[UsageMetric] = field(default_factory=list)
     quota_samples: list[QuotaSample] = field(default_factory=list)
     identified_turns: dict[str, TurnMetric] = field(default_factory=dict)
+    project_path: Path | None = None
 
     def active(self) -> bool:
         return any((self.turns, self.tools, self.pending, self.hooks, self.compactions, self.api_errors))
@@ -101,6 +105,9 @@ class Session:
         if other.first_turn_ts is not None:
             self.see_turn(other.first_turn_ts)
         self.unknown_first_turn |= other.unknown_first_turn
+        if self.project_path is None and other.project_path is not None:
+            self.project_path = other.project_path
+            self.project_hash = other.project_hash
         if other.first_seen_ts is not None:
             self.see(other.first_seen_ts)
         self.transcript_bytes += other.transcript_bytes
@@ -127,6 +134,7 @@ class Session:
             current.cache_write_tokens = turn.cache_write_tokens
         if current.model == "unknown":
             current.model = turn.model
+        current.carried_over |= turn.carried_over
         current.output_tokens = max(current.output_tokens, turn.output_tokens)
         current.tool_call_count = max(current.tool_call_count, turn.tool_call_count)
 

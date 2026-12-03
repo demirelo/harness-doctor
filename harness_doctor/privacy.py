@@ -11,6 +11,7 @@ import secrets
 import stat
 import tempfile
 from pathlib import Path
+from dataclasses import dataclass, field
 
 from . import SCHEMA_VERSION
 
@@ -132,19 +133,56 @@ def mcp_server_label(server: str, salt: str) -> str:
     return pseudonymize("mcp_srv", server.lower().replace("-", "_"), salt, 6)
 
 
+def mcp_server(value: object) -> str | None:
+    if isinstance(value, str):
+        if value.lower().startswith("mcp__"):
+            server, separator, tool = value[5:].partition("__")
+        elif value.lower().startswith("mcp_"):
+            server, separator, tool = value[4:].partition("_")
+        else:
+            return None
+        if server and separator and tool:
+            return server
+    return None
+
+
+def local_path(path: Path, salt: str) -> str | None:
+    try:
+        text = f"~/{path.relative_to(Path.home()).as_posix()}"
+    except ValueError:
+        text = path.as_posix()
+    if salt and salt in text:
+        return None
+    return "".join(char if char.isprintable() else "?" for char in text)
+
+
+@dataclass(slots=True)
+class LocalLabels:
+    """Display metadata kept outside the exportable snapshot."""
+    salt: str
+    sessions: dict[str, dict[str, str]] = field(default_factory=dict)
+    projects: dict[str, str] = field(default_factory=dict)
+    servers: dict[str, str] = field(default_factory=dict)
+    inventory: dict[str, dict[str, list[str]]] = field(default_factory=dict)
+
+    def name(self, value: object) -> str | None:
+        if (isinstance(value, str) and (not self.salt or self.salt not in value)
+                and re.fullmatch(r"[A-Za-z0-9_.:@/+ -]{1,120}", value)):
+            return value
+        return None
+
+    def server(self, value: str) -> None:
+        if name := self.name(value):
+            self.servers[mcp_server_label(value, self.salt)] = name
+
+
 def tool_label(value: object, salt: str) -> str:
     if not value:
         return "unknown"
     if isinstance(value, str):
         if value in TOOLS:
             return value
-        if value.lower().startswith("mcp__"):
-            server, separator, tool = value[5:].partition("__")
-        elif value.lower().startswith("mcp_"):
-            server, separator, tool = value[4:].partition("_")
-        else:
-            server, separator, tool = "", "", ""
-        if server and separator and tool:
+        if server := mcp_server(value):
             return mcp_server_label(server, salt)
     return pseudonymize("tool", value, salt)
 

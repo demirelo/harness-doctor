@@ -28,6 +28,7 @@ METRICS = (
     Metric("cold_start_avg_context_tokens", "cold_start_context_count"),
     Metric("cold_start_avg_cache_write_tokens", "cold_start_count"),
     Metric("main_cold_start_avg_context_tokens", "main_cold_start_context_count"),
+    Metric("main_cold_start_p50_context_tokens", "main_cold_start_context_count"),
     Metric("main_cold_start_avg_cache_write_tokens", "main_cold_start_count"),
     Metric("cache_read_per_tool", "completed_tool_calls", duration_sensitive=True),
     Metric("cache_write_per_tool", "completed_tool_calls", duration_sensitive=True),
@@ -46,9 +47,15 @@ METRICS = (
 MIN_OBSERVATIONS = 20
 MIN_BASELINE_DAYS = 5
 MIN_AFTER_DAYS = 3
-DEFINITION_SENSITIVE = frozenset({"friction_rate", "agent_or_env_rate"})
+DEFINITION_SENSITIVE = frozenset({
+    "friction_rate", "tool_error_rate", "agent_or_env_rate", "hook_denial_rate",
+    "cold_start_avg_context_tokens", "cold_start_avg_cache_write_tokens",
+    "main_cold_start_avg_context_tokens", "main_cold_start_p50_context_tokens",
+    "main_cold_start_avg_cache_write_tokens",
+})
+OPTIONAL_METRICS = frozenset({"strained_thread_rate", "main_cold_start_p50_context_tokens"})
 ADDED_METRICS = frozenset({"main_cold_start_avg_context_tokens",
-                          "main_cold_start_avg_cache_write_tokens", "agent_or_env_rate", "strained_thread_rate"})
+                          "main_cold_start_avg_cache_write_tokens", "agent_or_env_rate", *OPTIONAL_METRICS})
 COVERAGE_ISSUES = ("unreadable_files", "parse_warnings", "invalid_timestamps")
 COVERAGE_LEVEL = {"observed": 2, "partial_coverage": 1, "empty_window": 0, "no_sources": 0, "parse_failure": 0}
 
@@ -78,7 +85,7 @@ def _validated_metrics(summary: object, *, daily: bool, legacy: bool) -> dict:
         if legacy and metric.name in ADDED_METRICS:
             continue
         count = summary.get(metric.denominator)
-        if (legacy or metric.name == "strained_thread_rate") and (count is None or metric.name not in summary):
+        if (legacy or metric.name in OPTIONAL_METRICS) and (count is None or metric.name not in summary):
             continue
         if type(count) is not int or not _numeric(count) or metric.name not in summary:
             raise ValueError("Invalid snapshot observations")

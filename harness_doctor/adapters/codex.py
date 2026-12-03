@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 from ..errors import tool_outcome
 from ..models import PendingCall, QuotaSample, TurnMetric, UsageMetric
-from ..privacy import mcp_server_label, model_label, plan_label, tool_label
+from ..privacy import mcp_server_label, model_label, plan_label
 from .base import Adapter, config_root, extract_text_snippet, mapping, number
 
 
@@ -116,9 +116,11 @@ class CodexAdapter(Adapter):
             for prefix in ("mcp__", "mcp_"):
                 if lower.startswith(prefix):
                     if server := namespace[len(prefix):]:
+                        if self.labels is not None:
+                            self.labels.server(server)
                         return mcp_server_label(server, self.salt)
                     break
-        return tool_label(name, self.salt)
+        return self.call_label(name)
 
     def _see_call(self, window, session, call, payload):
         self.see_call(window, session, call)
@@ -126,8 +128,11 @@ class CodexAdapter(Adapter):
         if isinstance(name, str) and name.startswith("mcp__"):
             name = name.rsplit("__", 1)[-1]
         if name in ("exec", "js") and window.contains(call.timestamp):
-            labels = {mcp_server_label(server, self.salt)
-                      for server in _mcp_references(payload.get("arguments"), payload.get("input"))}
+            servers = _mcp_references(payload.get("arguments"), payload.get("input"))
+            if self.labels is not None:
+                for server in sorted(servers):
+                    self.labels.server(server)
+            labels = {mcp_server_label(server, self.salt) for server in servers}
             session.usage.extend(UsageMetric(call.timestamp, label) for label in sorted(labels or {MCP_UNATTRIBUTED}))
 
     def parse_file(self, path, records, window, size):
@@ -152,9 +157,8 @@ class CodexAdapter(Adapter):
             payload = mapping(rec.get("payload"))
             subtype = payload.get("type")
             if kind == "session_meta":
-                identity = self.session(payload.get("id") or path.stem, payload.get("cwd") or "unknown")
-                session.session_hash = identity.session_hash
-                session.project_hash = identity.project_hash
+                session.session_hash = self.thread_label(payload.get("id") or path.stem)
+                self.set_project(session, payload.get("cwd") or "unknown")
                 model = model_label(payload.get("model"), self.salt)
             elif kind == "turn_context" or subtype == "thread_settings_applied":
                 settings = payload if kind == "turn_context" else mapping(payload.get("thread_settings"))
@@ -191,8 +195,9 @@ class CodexAdapter(Adapter):
                     if call_id:
                         completed.add(call_id)
                     output = payload.get("output")
-                    category = tool_outcome(output, extract_text_snippet(output), call.name)
-                    window.complete(session, call, ts, category)
+                    message = extract_text_snippet(output)
+                    category = tool_outcome(output, message, call.name)
+                    window.complete(session, call, ts, category, message)
 
             primary = kind == "token_usage_record"
             fallback = kind == "event_msg" and subtype == "token_count"

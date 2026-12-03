@@ -412,7 +412,7 @@ class TestWindowAccounting(unittest.TestCase):
         self.assertEqual(classify_error("InputValidationError: malformed"), "invalid_tool_args")
         self.assertEqual(classify_error("File has been modified since read."), "edit_conflict")
         self.assertEqual(tool_outcome({"exit_code": 1, "output": "PreToolUse hook denied"},
-                                      "PreToolUse hook denied", "Bash"), "command_exit_nonzero")
+                                      "PreToolUse hook denied", "Bash"), "hook_denial")
         self.assertEqual(tool_outcome({"exit_code": 1, "stderr": "permission denied"}, "", "Bash"),
                          "permission_denied")
         self.assertIsNone(tool_outcome("HTTP 503 Service Unavailable", "HTTP 503 Service Unavailable", "Read"))
@@ -421,8 +421,93 @@ class TestWindowAccounting(unittest.TestCase):
         self.assertEqual(tool_outcome({"status": "FAILED"}, "HTTP 503", "Read"), "network_or_api_error")
         self.assertEqual(tool_outcome("Error: timed out", "Error: timed out", "Read"), "timeout")
         wait_output = '{"timed_out":true,"status":{}}'
-        self.assertEqual(tool_outcome(wait_output, wait_output, "wait_agent"), "timeout")
+        self.assertIsNone(tool_outcome(wait_output, wait_output, "wait_agent"))
         self.assertIsNone(tool_outcome(wait_output, wait_output, "Read"))
+
+    def test_harness_blocks_use_bounded_diagnostics(self):
+        from harness_doctor.errors import block_reason, classify_error, tool_outcome
+
+        cases = (
+            ("Bash", "PreToolUse:Bash hook error: private command", "hook_denial", "pretooluse_hook_block"),
+            ("Bash", "PostToolUse:Bash hook error", "hook_denial", "pretooluse_hook_block"),
+            ("Bash", "Denied by the hook", "hook_denial", "pretooluse_hook_block"),
+            ("Bash", "A variable in this command can't be checked", "bash_parser_block", "bash_var_uncheckable"),
+            ("exec", "This changes directory before running a version-control command", "bash_parser_block", "bash_cd_before_vcs"),
+            ("run_command", "This action requires approval", "permission_denied", "approval_required"),
+            ("Bash", "Permission for this action was denied by Claude Code auto mode", "permission_denied", "auto_mode_denial"),
+            ("Bash", "Auto-mode cannot determine whether this action is safe", "permission_denied", "auto_mode_denial"),
+            ("Edit", "File has not been read yet", "edit_conflict", "edit_unread_file"),
+            ("Edit", "File has been modified since read", "edit_conflict", "edit_stale_file"),
+            ("Edit", "string to replace not found", "edit_conflict", "edit_match_failed"),
+            ("Edit", "multiple occurrences", "edit_conflict", "edit_match_failed"),
+            ("Edit", "hunk failed", "edit_conflict", "edit_match_failed"),
+            ("Bash", "Blocked: sleep", "bash_parser_block", "blocked_guard"),
+            ("Bash", "zsh: parse error", "bash_parser_block", "shell_syntax_block"),
+            ("Read", "InputValidationError: invalid arguments", "invalid_tool_args", "invalid_tool_args"),
+        )
+        for tool, text, category, reason in cases:
+            with self.subTest(reason=reason, text=text):
+                text = f"<tool_use_error>\nFirst line of diagnostic\n\n{text}\n</tool_use_error>"
+                self.assertEqual(tool_outcome({"is_error": True}, text, tool), category)
+                self.assertEqual(block_reason(text, category), reason)
+        self.assertEqual(classify_error("header\n" * 12 + "requires approval", "Bash"), "command_exit_nonzero")
+        self.assertEqual(classify_error("x" * 4000 + "requires approval", "Bash"), "command_exit_nonzero")
+        self.assertEqual(tool_outcome("Exit code: 1\nOutput:\nTests failed", "Exit code: 1\nOutput:\nTests failed",
+                                      "Bash"), "command_exit_nonzero")
+        for tool in ("wait", "wait_agent"):
+            self.assertIsNone(tool_outcome('{"status":"TIMEOUT"}', '{"status":"TIMEOUT"}', tool))
+            self.assertIsNone(tool_outcome({"timed_out": True}, "", tool))
+            self.assertEqual(tool_outcome({"timed_out": True, "is_error": True}, "", tool), "timeout")
+            self.assertEqual(tool_outcome({"status": "FAILED", "message": "Agent exited"}, "", tool), "other_tool_error")
+            self.assertEqual(tool_outcome({"failed": True, "error": "Permission denied"}, "", tool), "permission_denied")
+            self.assertEqual(tool_outcome({"status": "FAILED", "error": "Agent exited unexpectedly"}, "", tool),
+                             "other_tool_error")
+
+    def test_claude_counts_tool_only_hook_denials_and_skips_carried_over_starts(self):
+        def assistant(offset, tokens, id, tools=None):
+            return {"type": "assistant", "timestamp": self.start + offset,
+                    "message": {"id": id, "model": "claude-sonnet-5-5", "usage": {"input_tokens": tokens},
+                                "content": tools or []}}
+
+        def hook_result(call_id):
+            return {"type": "user", "timestamp": self.start + 15, "message": {"content": [{
+                "type": "tool_result", "tool_use_id": call_id, "is_error": True,
+                "content": [{"type": "text", "text": "<tool_use_error>"},
+                            {"type": "text", "text": "PreToolUse:Bash hook error: private command"}],
+            }]}}
+
+        def hook_call(call_id):
+            return [{"type": "tool_use", "name": "Bash", "id": call_id}]
+
+        for index, marker in enumerate([
+            {"type": "user", "isCompactSummary": True, "timestamp": self.start - 1},
+            {"type": "system", "subtype": "compact_boundary", "timestamp": self.start - 1},
+            {"type": "summary"},
+        ]):
+            self.write(f"carried-{index}.jsonl", [marker, assistant(10, 250_000, f"first-{index}"),
+                                                assistant(11, 900_000, f"later-{index}")])
+        for index, value in enumerate((5_000, 12_000, 24_000, 190_000)):
+            call_id = f"call-{index}"
+            events = [assistant(10, value, f"clean-{index}", hook_call(call_id))]
+            if index == 0:
+                events.append({"type": "hook_denied", "timestamp": self.start + 14, "hookEvent": "PreToolUse"})
+            events.append(hook_result(call_id))
+            self.write(f"clean-{index}.jsonl", events)
+
+        data = ClaudeCodeAdapter([self.root]).collect(self.start, self.end)
+        report = build_snapshot(data, "24h", self.start, self.end, ["claude-code"])
+        row = report["overall"]
+        self.assertEqual((row["main_cold_start_count"], row["main_cold_start_p50_context_tokens"]), (4, 18_000))
+        self.assertAlmostEqual(row["main_cold_start_p90_context_tokens"], 140_200)
+        self.assertEqual((row["hook_denials"], row["tool_hook_denials"], row["hook_runs"]), (4, 4, 4))
+        self.assertEqual(report["error_attribution"]["top_block_reasons"], {"pretooluse_hook_block": 4})
+        for session in data.sessions.values():
+            if len(session.turns) == 2:
+                self.assertTrue(session.turns[0].carried_over)
+                self.assertFalse(session.turns[1].carried_over)
+        breakdown = report["cold_start_breakdown"]["claude-code"]
+        self.assertEqual(breakdown["by_model"][0]["count"], 4)
+        self.assertEqual(breakdown["by_project"][0]["p50_context_tokens"], 18_000)
 
     def test_codex_reconciles_both_record_orders_across_tool_events(self):
         def record(offset, kind, payload, **fields):

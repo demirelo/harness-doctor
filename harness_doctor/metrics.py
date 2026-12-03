@@ -44,8 +44,37 @@ def _cold_summary(turns: list[TurnMetric], prefix: str) -> dict:
         f"{prefix}cold_start_context_sum": context_sum,
         f"{prefix}cold_start_cache_write_sum": cache_write,
         f"{prefix}cold_start_avg_context_tokens": ratio(context_sum, len(contexts)),
+        f"{prefix}cold_start_p50_context_tokens": percentile(contexts, 50),
+        f"{prefix}cold_start_p90_context_tokens": percentile(contexts, 90),
         f"{prefix}cold_start_avg_cache_write_tokens": ratio(cache_write, len(turns)),
     }
+
+
+def _cold_breakdown(sessions: dict[tuple[str, str], Session]) -> dict:
+    models, projects = defaultdict(list), defaultdict(list)
+    for session in sessions.values():
+        if session.kind != "main":
+            continue
+        for turn in session.turns:
+            if turn.is_cold_start and turn.context_tokens:
+                models[turn.model].append(turn.context_tokens)
+                projects[session.project_hash].append(turn.context_tokens)
+
+    def rank(groups: dict, label: str) -> list[dict]:
+        ordered = sorted(groups.items(), key=lambda item: (-len(item[1]), item[0]))
+        return [{label: name, "count": len(values), "p50_context_tokens": percentile(values, 50),
+                 "avg_context_tokens": sum(values) / len(values)} for name, values in ordered[:3]]
+
+    return {"by_model": rank(models, "model"), "by_project": rank(projects, "project")}
+
+
+def _block_reasons(tools: list[ToolMetric]) -> dict[str, int]:
+    reasons = Counter(tool.block_reason for tool in tools if tool.block_reason)
+    return dict(sorted(reasons.items(), key=lambda item: (-item[1], item[0])))
+
+
+def _inferred_hook_denials(tools: list[ToolMetric], hooks: list[HookMetric]) -> int:
+    return max(0, sum(tool.error_category == "hook_denial" for tool in tools) - sum(hook.denied for hook in hooks))
 
 
 @dataclass(slots=True)
@@ -53,6 +82,7 @@ class Sample:
     turns: list[TurnMetric] = field(default_factory=list)
     tools: list[ToolMetric] = field(default_factory=list)
     hooks: list[HookMetric] = field(default_factory=list)
+    inferred_hook_denials: int = 0
     pending: int = 0
     compactions: int = 0
     api_errors: int = 0
@@ -80,6 +110,7 @@ class Sample:
             self.add_turn(turn, session.kind)
         self.tools.extend(session.tools)
         self.hooks.extend(session.hooks)
+        self.inferred_hook_denials += _inferred_hook_denials(session.tools, session.hooks)
         self.pending += len(session.pending)
         self.compactions += len(session.compactions)
         self.api_errors += len(session.api_errors)
@@ -93,8 +124,9 @@ class Sample:
         agent_or_env = sum(errors[key] for key in AGENT_OR_ENV)
         tool_latencies = [tool.duration_ms for tool in self.tools if tool.duration_ms is not None]
         hook_latencies = [hook.duration_ms for hook in self.hooks if hook.duration_ms is not None]
-        hook_runs = len(self.hooks)
-        hook_denials = sum(hook.denied for hook in self.hooks)
+        hook_runs = len(self.hooks) + self.inferred_hook_denials
+        hook_denials = sum(hook.denied for hook in self.hooks) + self.inferred_hook_denials
+        hook_observations = hook_runs if self.hooks else completed
         read = sum(turn.cache_read_tokens for turn in self.turns)
         write = sum(turn.cache_write_tokens for turn in self.turns)
         incoming = sum(turn.input_tokens for turn in self.turns)
@@ -143,10 +175,10 @@ class Sample:
             "hook_latency_p50_ms": percentile(hook_latencies, 50),
             "hook_runs": hook_runs,
             "hook_denials": hook_denials,
-            "hook_denial_observations": hook_runs or completed,
+            "hook_denial_observations": hook_observations,
             "tool_hook_denials": errors["hook_denial"],
-            "hook_denial_rate": ratio(hook_denials, hook_runs) if hook_runs else ratio(errors["hook_denial"], completed),
-            "hook_denial_basis": "hook_runs" if hook_runs else "completed_tool_calls",
+            "hook_denial_rate": ratio(hook_denials, hook_observations),
+            "hook_denial_basis": "hook_runs" if self.hooks else "completed_tool_calls",
             "compactions": self.compactions,
         }
 
@@ -219,6 +251,7 @@ def _session_summary(provider: str, session: Session, until_ts: float, context: 
         ),
         "transcript_bytes": session.transcript_bytes,
         "error_categories": dict(errors.most_common()),
+        "top_block_reasons": _block_reasons(session.tools),
         **context,
         **sample.summarize(),
     }
@@ -228,8 +261,11 @@ def _summaries(sessions: dict[tuple[str, str], Session], thread_context: dict) -
     sample, days = Sample(), defaultdict(Sample)
     sizes = []
 
+    def day_key(timestamp: float) -> str:
+        return datetime.fromtimestamp(timestamp, timezone.utc).date().isoformat()
+
     def bucket(timestamp: float) -> Sample:
-        return days[datetime.fromtimestamp(timestamp, timezone.utc).date().isoformat()]
+        return days[day_key(timestamp)]
 
     for key, session in sessions.items():
         context, daily = thread_context[key]
@@ -240,10 +276,18 @@ def _summaries(sessions: dict[tuple[str, str], Session], thread_context: dict) -
         sizes.append(session.transcript_bytes)
         for turn in session.turns:
             bucket(turn.timestamp).add_turn(turn, session.kind)
+        tool_days, hook_days = defaultdict(list), defaultdict(list)
         for tool in session.tools:
-            bucket(tool.timestamp).tools.append(tool)
+            day = bucket(tool.timestamp)
+            day.tools.append(tool)
+            if tool.error_category == "hook_denial":
+                tool_days[day_key(tool.timestamp)].append(tool)
         for hook in session.hooks:
             bucket(hook.timestamp).hooks.append(hook)
+            if hook.denied:
+                hook_days[day_key(hook.timestamp)].append(hook)
+        for day, tools in tool_days.items():
+            days[day].inferred_hook_denials += _inferred_hook_denials(tools, hook_days.get(day, []))
         for timestamp in session.pending:
             bucket(timestamp).pending += 1
         for timestamp in session.compactions:
@@ -291,7 +335,7 @@ def _summarize_quota(samples: list[QuotaSample]) -> dict | None:
                         projected_hours = round((100.0 - sample.used_percent) / rate_per_hour, 1)
         slots[slot] = {
             "window_hours": round(sample.window_minutes / 60, 2),
-            "used_percent": round(sample.used_percent, 1),
+            "used_percent": sample.used_percent,
             "resets_at_utc": utc(sample.resets_at) if sample.resets_at else None,
             "observed_at_utc": utc(sample.timestamp),
             "plan_type": sample.plan_type,
@@ -356,10 +400,11 @@ def build_snapshot(data: CollectedData, window_label: str, since_ts: float, unti
         daily_shares = defaultdict(list)
         thread_context[key] = _context_share(session.turns, daily_shares, model_max), daily_shares
     overall, daily = _summaries(data.sessions, thread_context)
-    by_provider, daily_by_provider = {}, {}
+    by_provider, daily_by_provider, breakdown = {}, {}, {}
     for provider in providers:
         sessions = {key: session for key, session in data.sessions.items() if key[0] == provider}
         by_provider[provider], daily_by_provider[provider] = _summaries(sessions, thread_context)
+        breakdown[provider] = _cold_breakdown(sessions)
     rows = []
     by_category, by_tool = Counter(), Counter()
     for key, session in sorted(data.sessions.items()):
@@ -415,6 +460,7 @@ def build_snapshot(data: CollectedData, window_label: str, since_ts: float, unti
         "overall": overall,
         "by_provider": by_provider,
         "consumption": consumption,
+        "cold_start_breakdown": breakdown,
         "daily": {"overall": daily, "by_provider": daily_by_provider},
         "error_attribution": {
             "by_category": dict(by_category.most_common()),
@@ -423,6 +469,7 @@ def build_snapshot(data: CollectedData, window_label: str, since_ts: float, unti
                           for name, categories in ERROR_BUCKETS.items()},
             "friction_by_category": {key: count for key, count in by_category.most_common() if key in FRICTION},
             "top_error_sessions": top,
+            "top_block_reasons": _block_reasons(data.tools),
         },
         "sessions": rows,
     }

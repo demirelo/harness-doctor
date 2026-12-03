@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from harness_doctor import METRIC_DEFINITIONS_VERSION
 from harness_doctor.cli import main
 from harness_doctor.adapters.base import Window
 from harness_doctor.adapters.codex import CodexAdapter
@@ -19,6 +20,7 @@ from harness_doctor.delta import compute_delta, load_snapshot
 from harness_doctor.findings import diagnose_snapshot
 from harness_doctor.metrics import _context_default, build_snapshot
 from harness_doctor.models import CollectedData, Coverage, HookMetric, Session, ToolMetric, TurnMetric
+from harness_doctor.thresholds import COLD_P50, apply_overrides, calibrate_profile, evaluate_consumption, parse_override
 
 
 DAY = 86_400
@@ -226,7 +228,7 @@ class DeltaTests(unittest.TestCase):
     def test_metric_definitions_and_legacy_snapshot_disk_comparability(self):
         before, after = snapshot(START), snapshot(START + 6 * DAY, context=60_000)
         future = deepcopy(after)
-        future["metric_definitions_version"] = "3"
+        future["metric_definitions_version"] = str(int(METRIC_DEFINITIONS_VERSION) + 1)
         report = compute_delta(before, future)
         rows = {row["metric"]: row for row in report["overall"]}
         for key in ("friction_rate", "agent_or_env_rate"):
@@ -319,14 +321,17 @@ class DeltaTests(unittest.TestCase):
         self.assertNotIn("cold-start", [finding.id for finding in diagnose_snapshot(report)])
         turn_main.input_tokens = 53_492
         report = build_snapshot(data, "24h", START, START + DAY, ["codex"])
-        finding = next(finding for finding in diagnose_snapshot(report) if finding.id == "cold-start")
+        self.assertNotIn("cold-start", [finding.id for finding in diagnose_snapshot(report)])
+        profile = apply_overrides(None, [parse_override("codex.cold_start=45000:target")])
+        finding = next(finding for finding in diagnose_snapshot(report, thresholds=profile) if finding.id == "cold-start")
         self.assertEqual((finding.observed, finding.threshold, finding.denominator), (53_492, 45_000, 1))
-        self.assertIn("--days 7 --providers codex --metric main_cold_start_avg_context_tokens", finding.verify.command)
+        self.assertEqual(finding.verify.command, "harness-doctor doctor --window 1h --providers codex")
+        self.assertIsNone(finding.verify.earliest_date)
 
     def test_cold_start_targets_largest_measured_contributor_and_explains_unknown_remainder(self):
         report = snapshot(START)
         row = report["by_provider"]["codex"]
-        row.update({"main_cold_start_avg_context_tokens": 68_000, "main_cold_start_context_count": 25})
+        row.update({COLD_P50: 68_000, "main_cold_start_avg_context_tokens": 10_000, "main_cold_start_context_count": 25})
         inventory = {
             "rules": {"tokens_estimate": 1700}, "skills": {"description_tokens_estimate": 2600},
             "mcp": {"count": 12},
@@ -566,8 +571,8 @@ class DeltaTests(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         self.assertTrue(tpath.is_file())
         saved = json.loads(tpath.read_text(encoding="utf-8"))
-        self.assertEqual(saved["thresholds"]["by_provider"]["claude-code"]["main_cold_start_avg_context_tokens"]["intent"], "guardrail")
-        self.assertEqual(saved["thresholds"]["by_provider"]["claude-code"]["main_cold_start_avg_context_tokens"]["value"], 25_000)
+        self.assertEqual(saved["thresholds"]["by_provider"]["claude-code"][COLD_P50]["intent"], "guardrail")
+        self.assertEqual(saved["thresholds"]["by_provider"]["claude-code"][COLD_P50]["value"], 25_000)
 
         # User target override triggers finding below default 45k, and =off disables check.
         with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_dir)}), \
@@ -605,10 +610,10 @@ class DeltaTests(unittest.TestCase):
         c_row = compact["consumption"]["by_provider"]["claude-code"]
         self.assertEqual((c_row["status"], c_row["root_cause"], c_row.get("drivers", [])), ("fast", "workload_driven", []))
         pace = next(f for f in compact["findings"] if f["id"] == "usage-pace")
-        self.assertIn("No harness regression detected", pace["levers"][0]["action"])
+        self.assertEqual("Review workload and model choice", pace["levers"][0]["action"])
 
-        # Mixed fast burn: 2x turns/day + high permission friction churn.
-        write_history(now - 24 * 3600, 1, claude_turns_per_day=45, cold=20_000, ctx=20_000, err_count=10)
+        # Mixed fast burn: more turns per day and more tokens per turn, with permission friction churn.
+        write_history(now - 24 * 3600, 1, claude_turns_per_day=45, cold=25_000, ctx=25_000, err_count=10)
         with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(claude_dir)}), \
              patch("harness_doctor.cli.time.time", return_value=now):
             code, out, err = self.cli("doctor", "--window", "24h", "--providers", "claude-code", "--thresholds", str(tpath), "--json")
@@ -616,3 +621,69 @@ class DeltaTests(unittest.TestCase):
         c_row = json.loads(out)["consumption"]["by_provider"]["claude-code"]
         self.assertEqual((c_row["status"], c_row["root_cause"]), ("fast", "mixed"))
         self.assertIn("retry_churn", c_row["drivers"])
+
+    def test_calibration_caps_guardrails_and_uses_active_days(self):
+        baseline = snapshot(START, days=7, count=25, context=20_000)
+        stats = baseline["by_provider"]["codex"]
+        stats.update({COLD_P50: 44_000, "avg_context_tokens": 330_000, "friction_rate": .26})
+        days = baseline["daily"]["by_provider"]["codex"]
+        first, second, inactive = list(days)[:3]
+        last_day = days[first] | {"non_cache_tokens_sum": 600_000, "total_tokens_sum": 2_000_000,
+                                  "subagent_turns": 5, "compactions": 2}
+        days.clear()
+        days.update({first: last_day, second: last_day | {"non_cache_tokens_sum": 200_000},
+                     inactive: last_day | {"turns": 0, "completed_tool_calls": 200}})
+        profile, notes = calibrate_profile(baseline)
+        self.assertEqual(profile["baseline"]["by_provider"]["codex"]["non_cache_tokens_per_day"], 400_000)
+        self.assertEqual(profile["baseline"]["by_provider"]["codex"]["active_day_max_non_cache"], 600_000)
+        self.assertEqual(profile["baseline"]["by_provider"]["codex"]["subagent_turn_share"], .2)
+        self.assertEqual(profile["baseline"]["by_provider"]["codex"]["compaction_rate"], .08)
+        rules = profile["thresholds"]["by_provider"]["codex"]
+        self.assertEqual([rules[key]["value"] for key in (COLD_P50, "avg_context_tokens", "friction_rate")],
+                         [45_000, 250_000, .08])
+        self.assertTrue(any("--set codex.friction_rate=0.26:guardrail" in note for note in notes))
+        manual = apply_overrides(profile, [parse_override("codex.friction_rate=.4:guardrail")])
+        updated, _ = calibrate_profile(baseline, manual)
+        self.assertEqual(updated["thresholds"]["by_provider"]["codex"]["friction_rate"]["value"], .4)
+
+    def test_consumption_requires_active_day_peak_and_gates_pace_per_slot(self):
+        current = snapshot(START, days=1, count=259, context=18_000)
+        row = current["by_provider"]["codex"]
+        row.update({COLD_P50: 100_000, "main_cold_start_context_count": 20,
+                    "friction_rate": .30, "friction_errors": 60,
+                    "compactions": 4, "subagent_cold_start_count": 12})
+        baseline = apply_overrides(None, [
+            parse_override("codex.burn_ratio=1.2:target"), parse_override("codex.quota_pace=1.2:target"),
+        ])
+        base = {"non_cache_tokens_per_day": 100_000, "active_day_max_non_cache": 300_000,
+                "turns_per_day": 100, "calls_per_day": 100, "subagent_turn_share": .35}
+        baseline["baseline"]["by_provider"]["codex"] = base
+        cons = current["consumption"]["by_provider"]["codex"]
+        cons.update({"non_cache_tokens_per_day": 247_000, "subagent_turn_share": .46})
+        quota = {"max_used_percent": 16.0, "max_pace_ratio": 3.0, "limit_hits": 0,
+                 "slots": {"primary": {"used_percent": 16, "pace_ratio": .8},
+                           "secondary": {"used_percent": 3, "pace_ratio": 3.0}}}
+        cons["quota"] = quota
+
+        def check():
+            return evaluate_consumption(current, baseline)["by_provider"]["codex"]
+
+        self.assertEqual(check()["status"], "normal")
+        base["active_day_max_non_cache"] = 246_000
+        actual = check()
+        self.assertEqual((actual["burn_vs_baseline"], actual["volume_vs_baseline"]), (2.47, 2.59))
+        self.assertEqual((actual["status"], actual["root_cause"], actual["drivers"]),
+                         ("budget_exceeded", "workload_driven", []))
+        cons["non_cache_tokens_per_day"] = 400_000
+        self.assertNotIn("subagent_fanout", check()["drivers"])
+        self.assertNotIn("context_cache_thrash", check()["drivers"])
+        row["compactions"] = 6
+        cons["subagent_turn_share"] = .51
+        self.assertIn("subagent_fanout", check()["drivers"])
+        self.assertIn("context_cache_thrash", check()["drivers"])
+        cons["non_cache_tokens_per_day"] = 100_000
+        quota["slots"]["secondary"]["used_percent"] = 15.0
+        self.assertEqual(check()["alert_pace_ratio"], 3.0)
+        quota["slots"]["secondary"]["used_percent"] = 3.0
+        quota["limit_hits"] = 1
+        self.assertEqual(check()["status"], "budget_exceeded")

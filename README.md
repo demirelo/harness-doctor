@@ -2,7 +2,7 @@
   <img src="assets/icon.svg" width="56" height="56" alt="Harness Doctor">
   <h1>Harness Doctor</h1>
   <p><strong>A 100% offline, strictly privacy-preserving local check-up for coding agents.</strong></p>
-  <p>Diagnose context bloat, tool friction, and cold-start overhead across <strong>Claude Code</strong>, <strong>Codex</strong>, and <strong>Antigravity</strong> — then test one reversible change and verify the 7-day delta.</p>
+  <p>Diagnose context bloat, tool friction, and cold-start overhead across <strong>Claude Code</strong>, <strong>Codex</strong>, and <strong>Antigravity</strong> — then test one reversible change and measure the result.</p>
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563eb.svg" alt="MIT License"></a>
     <img src="https://img.shields.io/badge/python-3.10%2B-2563eb.svg" alt="Python 3.10+">
@@ -23,7 +23,7 @@ Harness Doctor flips that loop around: **measure → diagnose → test one rever
 
 - **Built for both you and your agent:** `doctor` prints a fast, scannable triage table for humans and emits a compact `< 8 KB` JSON contract (`harness-doctor.diagnosis/1`) so Claude Code, Codex, or Antigravity can read the diagnosis in one step, inspect the culprit, and propose one reversible fix.
 - **Separates harness friction from normal work:** failed tests or non-zero builds (`work_or_external`) are tracked separately from shell parser blocks, hook denials, edit conflicts, and bad tool args (`harness_friction`).
-- **Noise-aware 7-day verification:** `delta --at` guards against day-to-day workload swings by requiring full UTC days and a strict majority of after-days crossing the baseline noise band before calling an improvement.
+- **Seven-day comparisons:** `delta --at` requires full UTC days and a strict majority of qualifying after-days to cross the baseline band. Normal workload changes can also meet these rules.
 
 <p align="center">
   <img src="assets/loop-architecture.svg" width="100%" alt="Measure, diagnose, test, and verify loop">
@@ -42,9 +42,9 @@ cd harness-doctor
 
 A local 24-hour scan measured 355 threads, 10,255 turns and 13,149 completed tool calls. Codex averaged 128,571 cache-read tokens per completed call after usage reconciliation. The seven-day A/A comparison found zero overall moves and three provider-level moves. [Baseline experiment](experiments/000-baseline-telemetry.md)
 
-- **Reads** local transcripts and supported user-level configuration.
+- **Reads** local transcripts and supported user, plugin, and project configuration.
 - **Writes** a private `0600` snapshot when you use `doctor --save` (creating a salt if needed), a private `0600` thresholds/baseline file when you pass `--calibrate` or `--set`, or a private `0600` offline HTML report when you pass `--html PATH` on `doctor` or `delta` without creating a salt file. Plain `doctor` writes nothing.
-- **Redacts** prompts, replies, command text, real paths, thread titles, secrets, and private names. Reports can include public model IDs, built-in tools, fixed error categories, and salted aliases. Aliases and aggregates can still link activity within a report.
+- **Keeps content private.** All modes omit prompts, replies, command text, thread titles, and credential values. Redacted output uses salted aliases for private identifiers. It can include public model IDs, built-in tool names, and fixed diagnostic labels.
 - **Runs offline** without third-party packages. Verify the [zero-network and zero-exec AST test](tests/test_privacy_and_install.py) with `python3 -W error -m unittest tests.test_privacy_and_install.StaticPrivacyTests.test_runtime_ast_has_zero_network_and_zero_exec`.
 
 ## Install the skill
@@ -63,7 +63,7 @@ Once installed, ask your agent to **run `harness-doctor`** (defined in [`SKILL.m
 
 | Command | Use |
 | --- | --- |
-| `doctor` | Read the provider table, consumption pace, up to three findings, top threads, and user-level inventory. Add `--errors` for error attribution, `--calibrate` or `--set SPEC` for personal thresholds, `--max-rule-lines N` for rule-line budget, or `--html PATH` for a visual offline report. |
+| `doctor` | Read the provider table, consumption pace, up to three findings, top threads, and configuration inventory. Add `--errors` for error attribution, `--calibrate` or `--set SPEC` for personal thresholds, `--max-rule-lines N` for rule-line budget, or `--html PATH` for a visual offline report. |
 | `sessions` | Rank up to 15 threads by context, peak context, context share, cache reads per tool, friction, errors, disk, or turns. Run `sessions --help` for sort names. |
 | `delta` | Compare two saved snapshots or use `--at YYYY-MM-DD --days N`. Use `--metric NAME` to designate a primary metric and `--html PATH` for a visual offline report. |
 
@@ -71,15 +71,19 @@ All three commands accept `--providers claude-code,codex,antigravity` and `--jso
 
 ### Terminal, JSON, and HTML reports
 
-`doctor --json` prints a `harness-doctor.diagnosis/1` object with health, coverage, window bounds, provider summaries, inventory, and up to three findings and threads. Output stays below 8,000 UTF-8 bytes including the newline. Use `--errors --json` to include category counts, top tools and top error threads within that budget. Each finding gives an observed value, threshold, denominator, reversible lever, and verification command. Levers that disable configuration include a safety check.
+`doctor --json` prints a `harness-doctor.diagnosis/1` object with health, coverage, window bounds, provider summaries, inventory, and up to three findings and threads. Output stays below 8,000 UTF-8 bytes including the newline. Use `--full` to see details omitted from compact output. Use `--errors --json` to include category counts, normalized block reasons, top tools, and top error threads within that budget. Each finding gives an observed value, threshold, denominator, reversible lever, and verification command. Levers that disable configuration include a safety check.
+
+`doctor` and `sessions` show local project names and transcript paths in interactive text mode when available. The doctor inventory also shows local MCP server and skill names. Piped text and JSON default to strict redaction. Use `--reveal` to show these labels explicitly or `--redact` to hide them in a terminal. `--save`, `--html`, and thresholds files always use strict redaction.
 
 `doctor --html PATH` and `delta --html PATH` render a self-contained light/dark HTML report with inline SVG provider charts, consumption pace cards, findings cards, top threads, and inventory (`--errors` includes attribution charts). HTML files contain zero `<script>` tags and zero network URLs, write at `0600` without creating persistent salt/state files, apply the same strict redaction, and refuse to overwrite unrelated files, symlinks, or directories.
 
 ### Thresholds, calibration, and consumption pace
 
-Built-in thresholds act only as starting reference heuristics (`45,000` main cold start, `100,000` cache read/tool, `250,000` average context, `8%` harness friction, `5%` agent/env failure rate, `20%` strained threads, `1.5x` quota/baseline pace). Run `doctor --window 7d --calibrate` (with your agent or directly) to record your personal baseline and guardrail budgets in a private `0600` `thresholds.json` file under state directory (or `--thresholds PATH`), without creating a salt file. Adjust any metric per-provider or globally via `--set [provider.]metric=value[:target|guardrail]|off` (`cold_start`, `cache_per_tool`, `avg_context`, `friction`, `agent_env`, `strained`, `hook_latency`, `hook_denials`, `quota_pace`, `burn_ratio`, `daily_non_cache`, `daily_tokens`).
+Built-in thresholds act only as starting reference heuristics (`45,000` median main-thread cold start, `100,000` cache read/tool, `250,000` average context, `8%` harness friction, `5%` agent/env failure rate, `20%` strained threads, `1.5x` quota/baseline pace). Run `doctor --window 7d --calibrate` (with your agent or directly) to record your personal baseline and guardrail budgets in a private `0600` `thresholds.json` file under state directory (or `--thresholds PATH`), without creating a salt file. Calibration caps automatic guardrails at built-in defaults and reports measurements above them. Use an explicit `--set ...:guardrail` to accept a higher value. Adjust any metric per-provider or globally via `--set [provider.]metric=value[:target|guardrail]|off` (`cold_start`, `cache_per_tool`, `avg_context`, `friction`, `agent_env`, `strained`, `hook_latency`, `hook_denials`, `quota_pace`, `burn_ratio`, `daily_non_cache`, `daily_tokens`).
 
-`doctor` also tracks daily non-cache/total token burn against your calibrated baseline and local quota telemetry when present (such as Codex `rate_limits` window percentages and reset times, while redacting balances and private names). Whenever consumption runs fast (`usage-pace`), Harness Doctor attributes the root cause into `harness_related` (`cold_start_bloat`, `context_cache_thrash`, `retry_churn`, `subagent_fanout`), `mixed`, or `workload_driven` so you only tweak harness configuration when harness overhead caused the spike.
+`doctor` compares daily token burn with a baseline from UTC days with at least one turn. A relative burn alert must exceed both the baseline mean multiplied by the burn threshold and the largest active-day total, when available. Quota pace requires at least 15% use in the same quota window. Use of at least 80% or a reported limit hit can trigger an alert on its own.
+
+The `usage-pace` finding uses reported telemetry to estimate whether faster burn is `harness_related`, `mixed`, or `workload_driven`. If burn rose no more than 5% faster than turn or call volume, the finding classifies the increase as workload-driven. Check the recorded driver and its evidence before changing a setting.
 
 `doctor --json --full` prints the schema 0.3 snapshot. `doctor --json --save [PATH]` keeps the compact diagnosis on stdout and writes the full snapshot to disk for `delta`. A bare `--save` writes under the state directory's `snapshots/` folder. An explicit path can replace an existing snapshot with a valid privacy block. Use a new path for other files, including older snapshots that lack the block.
 
@@ -95,11 +99,13 @@ State defaults to `~/.local/state/harness-doctor`. `HARNESS_DOCTOR_HOME` overrid
 
 Coverage counts matched and scanned files, stale files skipped, unreadable files, parse warnings, and invalid timestamps. The scanner skips files whose modification time is over one hour earlier than the window start. It reads selected files from the first line to preserve earlier events that affect cold starts and pending calls. Preserve modification times with care when restoring transcripts. Exit 0 indicates observed activity, including partial coverage. Exit 3 indicates no observed turns or completed calls. Exit 2 indicates a usage, comparison, or file error.
 
-Tool results count at completion. Pending calls started in the window and had no observed result by its cutoff. The error buckets are harness friction, agent or environment errors, and work or external errors. Each rate uses completed calls as its denominator. Standalone API errors have a separate count.
+Tool results count at completion. Pending calls started in the window and had no observed result by its cutoff. The error buckets are harness friction, agent or environment errors, and work or external errors. Each rate uses completed calls as its denominator. Standalone API errors have a separate count. A normal polling timeout from `wait` or `wait_agent` counts as a completed call. Explicit failures still count as errors. The scanner reads up to 12 non-empty lines of a bounded diagnostic to assign fixed block reasons. Hook denials reported only in tool results count toward the hook totals. When both sources report denials in the same session, the scanner estimates overlap from their counts.
 
-Main-thread and subagent cold starts have separate averages. Context share uses declared capacity first. The report labels fallback capacities as defaults or inferred tiers; inferred tiers apply across all undeclared turns for that model in the scan whenever any turn exceeds its family default. Built-in defaults include 1 million tokens for Gemini and Claude Opus 5.5, and 200,000 for Claude Sonnet and Haiku, GPT, o-series, and Codex families. The strained-thread rate counts threads at 65% average or 85% peak context use among threads with usable capacity estimates. Daily rate buckets count each qualifying thread once per UTC day. Disk MB describes the current size of active transcript files.
+The report counts main-thread and subagent cold starts separately and gives mean, median (p50), and p90 context tokens. Claude Code starts that carry a summary or compaction forward are excluded. Provider breakdowns list the three models and projects with the most measured main-thread starts. `MainCold` shows the count and `ColdP50` shows its median. For a cold-start intervention, run `harness-doctor doctor --window 1h --providers NAME` around the change and compare one fresh main thread before with one after, using each first turn's context. Context share uses declared capacity first. The report labels fallback capacities as defaults or inferred tiers; inferred tiers apply across all undeclared turns for that model in the scan whenever any turn exceeds its family default. Built-in defaults include 1 million tokens for Gemini and Claude Opus 5.5, and 200,000 for Claude Sonnet and Haiku, GPT, o-series, and Codex families. The strained-thread rate counts threads at 65% average or 85% peak context use among threads with usable capacity estimates. Daily rate buckets count each qualifying thread once per UTC day. Disk MB describes the current size of active transcript files.
 
-The inventory covers user-level rules, MCP servers, hooks, and skill folders. It excludes `~/.claude/plugins`. Antigravity uses `~/.gemini/config/hooks.json` and `~/.gemini/antigravity/mcp_config.json` with `~/.gemini/settings.json` as a fallback for missing or empty files. Skill token estimates use the frontmatter description length divided by four. The scanner counts explicit Claude Skill calls and MCP aliases it can attribute. Usage remains `unknown` for shared skills, incomplete provider coverage, and Codex MCP when a code-mode call lacks a clear server reference. Counts describe observed calls within the selected window. Check ownership, references, and rollback before removing configuration. [Candidate Methods](primitives/README.md)
+The inventory covers user rules, hooks, skills, and MCP configuration. For Claude Code it also scans installed plugin skills and MCP configuration, plus MCP configuration for projects seen in the window. The MCP inventory lists configured and observed counts separately. Observed counts cover the distinct server labels the scanner can attribute. Usage remains unknown for shared skills and incomplete data, including Codex MCP calls without a clear server reference.
+
+Skill token estimates divide each frontmatter description length by four. The inventory shows the average description cost per skill and omits no-call skill counts for windows under seven days unless measured descriptions exceed 10% of the provider's main cold-start median. Antigravity uses `~/.gemini/config/hooks.json` and `~/.gemini/antigravity/mcp_config.json`, with `~/.gemini/settings.json` as a fallback for missing or empty files. [Candidate Methods](primitives/README.md)
 
 ## Compare windows
 
@@ -116,7 +122,7 @@ Save a baseline with `./scripts/harness-doctor doctor --window 7d --save`. A 24-
 - **Improved** and **regressed** apply to the designated primary metric. Exploratory rows use **moved** when they meet the same evidence rules. Workload changes can produce the same pattern.
 - **Not comparable** covers mismatched provider sets, degraded coverage, saved-window durations that differ by more than 20% of the before duration, differing hook denominators, and measurements missing from either snapshot. Coverage loss applies to the affected provider and to the aggregate. Disk rows are always incomparable because snapshots and scans measure current file sizes.
 
-Rates use summed numerators and denominators. Window percentiles use individual observations. Hook denial rate uses hook runs where available and completed calls otherwise. Schema 0.3 uses metric definitions version 2. Schema 0.2 snapshots can still be read and compared where compatible, including context metrics.
+Rates use summed numerators and denominators. Window percentiles use individual observations. Hook denial rate uses hook runs where available and completed calls otherwise. Current schema 0.3 snapshots use metric definitions version 3. Delta withholds affected verdicts across definition versions. Schema 0.2 snapshots can still be read and compared where compatible, including context metrics.
 
 ## License
 

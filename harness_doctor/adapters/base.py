@@ -10,8 +10,9 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ..errors import block_reason
 from ..models import CollectedData, Coverage, PendingCall, Session, ToolMetric, UsageMetric
-from ..privacy import pseudonymize, run_salt
+from ..privacy import LocalLabels, local_path, mcp_server, pseudonymize, run_salt, tool_label
 
 
 def config_root(variable: str, default: str) -> Path:
@@ -70,10 +71,20 @@ def extract_text_snippet(content: object) -> str:
         for field in ("text", "message", "error", "content", "stderr", "output"):
             if isinstance(content.get(field), str) and content[field]:
                 return content[field][:4000]
+            if field == "error" and isinstance(content.get(field), dict):
+                error = content[field]
+                for key in ("message", "type"):
+                    if isinstance(error.get(key), str) and error[key]:
+                        return error[key][:4000]
     if isinstance(content, list):
+        parts, remaining = [], 4000
         for item in content:
             if isinstance(item, (str, dict)) and (text := extract_text_snippet(item)):
-                return text
+                parts.append(text[:remaining])
+                remaining -= len(parts[-1]) + 1
+                if remaining <= 0:
+                    break
+        return "\n".join(parts)
     return ""
 
 
@@ -91,11 +102,13 @@ class Window:
 
     def complete(
         self, session: Session, call: PendingCall, timestamp: float | None, category: str | None,
+        diagnostic: str = "",
     ) -> None:
         if self.contains(timestamp):
             elapsed = (timestamp - call.timestamp) * 1000 if call.timestamp is not None else -1
             duration = round(elapsed, 2) if 0 <= elapsed <= 900_000 else None
-            session.tools.append(ToolMetric(timestamp, call.name, duration, category, call.timestamp))
+            session.tools.append(ToolMetric(timestamp, call.name, duration, category, call.timestamp,
+                                            block_reason(diagnostic, category)))
         elif timestamp is None or timestamp >= self.until:
             self.pending(session, call)
 
@@ -106,15 +119,31 @@ class Adapter:
     default_roots: tuple[tuple[str, Path], ...]
     timed_kinds: tuple[str, ...]
 
-    def __init__(self, roots: list[Path] | None = None, *, salt: str | None = None) -> None:
+    def __init__(self, roots: list[Path] | None = None, *, salt: str | None = None,
+                 labels: LocalLabels | None = None) -> None:
         self.roots = (
             [(f"configured root {index}", Path(path).expanduser()) for index, path in enumerate(roots, 1)]
             if roots is not None else list(self.default_roots)
         )
         self.salt = run_salt() if salt is None else salt
+        self.labels = labels
 
     def session(self, thread: object, project: object) -> Session:
-        return Session(self.thread_label(thread), pseudonymize("proj", project, self.salt, 10))
+        session = Session(self.thread_label(thread), "")
+        self.set_project(session, project)
+        return session
+
+    def set_project(self, session: Session, project: object) -> None:
+        if isinstance(project, str) and "\0" not in project and Path(project).is_absolute():
+            session.project_path = Path(project)
+        elif session.project_path is not None:
+            return
+        session.project_hash = pseudonymize("proj", project, self.salt, 10)
+
+    def call_label(self, name: object) -> str:
+        if self.labels is not None and (server := mcp_server(name)):
+            self.labels.server(server)
+        return tool_label(name, self.salt)
 
     def thread_label(self, thread: object) -> str:
         return pseudonymize("sess", f"{self.name}:{thread}", self.salt, 10)
@@ -186,6 +215,14 @@ class Adapter:
                         for session in projected:
                             session.transcript_bytes = info.st_size if session is owner else 0
                             key = (self.name, session.session_hash)
+                            if self.labels is not None and (session.active() or session.identified_turns):
+                                project = session.project_path
+                                label = self.labels.name(project.name) if project else None
+                                if label:
+                                    self.labels.projects[session.project_hash] = label
+                                display = self.labels.sessions.setdefault(session.session_hash, {})
+                                if transcript := local_path(path, self.salt):
+                                    display.setdefault("transcript_path", transcript)
                             if key in data.sessions:
                                 data.sessions[key].merge(session)
                             else:
@@ -221,7 +258,7 @@ class Adapter:
             session.turns.sort(key=lambda turn: turn.timestamp)
             if session.first_turn_ts is not None:
                 first = session.turns[0] if session.turns else None
-                if first and first.timestamp == session.first_turn_ts and not session.unknown_first_turn:
+                if first and first.timestamp == session.first_turn_ts and not session.unknown_first_turn and not first.carried_over:
                     first.is_cold_start = True
         data.sessions = {key: session for key, session in data.sessions.items() if session.active()}
         incomplete = coverage.unreadable_files or coverage.parse_warnings or coverage.invalid_timestamps

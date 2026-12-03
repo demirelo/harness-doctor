@@ -246,9 +246,11 @@ def _inventory_text(item: dict, fmt) -> str:
     count = fmt(item["count"]) if item.get("status") == "known" else "unknown"
     details = []
     if "description_tokens_estimate" in item:
-        details.append(f"~{fmt(item['description_tokens_estimate'])} desc tokens")
-    if usage := item.get("usage"):
-        details.append("usage unknown" if usage["status"] == "unknown" else f"{fmt(usage['count'])} unused")
+        details.append(f"~{fmt(item['description_tokens_estimate'])} description tokens")
+        if item.get("avg_description_tokens_estimate") is not None:
+            details.append(f"~{fmt(item['avg_description_tokens_estimate'])} tokens/skill")
+    if (usage := item.get("usage")) and usage["status"] != "short_window":
+        details.append("usage unknown" if usage["status"] == "unknown" else f"{fmt(usage['count'])} with no calls observed")
     return f"{count} ({', '.join(details)})" if details else count
 
 
@@ -288,8 +290,10 @@ def _render_findings(findings: list[Finding], fmt) -> str:
         )
         src_badge = (
             f'<span class="pill pill-info">{_esc(finding.threshold_intent)}</span>'
-            if finding.threshold_source == "user" else ""
+            if finding.threshold_source != "default" else ""
         )
+        earliest = finding.verify.earliest_date
+        timing = f'<span>Earliest UTC date <span class="mono">{_esc(earliest)}</span></span>' if earliest else ""
         cards.append(
             f'<div class="card finding">'
             f'<div class="finding-top">'
@@ -304,7 +308,7 @@ def _render_findings(findings: list[Finding], fmt) -> str:
             + f'<div class="muted" style="font-size:12.5px">{_esc(finding.evidence_note)}</div>'
             + safety_html
             + f'<div class="verify-box"><span><strong>Verify:</strong> <code>{_esc(finding.verify.command)}</code></span>'
-            f'<span>Earliest UTC date: <span class="mono">{_esc(finding.verify.earliest_date)}</span></span></div>'
+            f'{timing}</div>'
             f'</div>'
         )
     return (
@@ -351,19 +355,46 @@ def _render_inventory(inventory: dict, fmt) -> str:
             f'{_inventory_text(rules, fmt)} · {fmt(rules["lines"])} lines '
             f'(~{fmt(rules["tokens_estimate"])} tok, {fmt(rules["lines_over_budget"])} over)'
         )
+        plugin_skills = ""
+        if "plugin_skills" in inv:
+            plugin_skills = (f'<div class="inv-line"><span class="muted">Plugin skills</span>'
+                             f'<span class="mono">{_esc(_inventory_text(inv["plugin_skills"], fmt))}</span></div>')
         cards.append(
             f'<div class="card">'
             f'<div style="font-weight:650;margin-bottom:8px">{_provider_dot(provider)}{_esc(provider)}</div>'
             f'<div class="inv-line"><span class="muted">Rules</span><span class="mono">{_esc(rules_val)}</span></div>'
-            f'<div class="inv-line"><span class="muted">MCP servers</span><span class="mono">{_esc(_inventory_text(inv["mcp"], fmt))}</span></div>'
-            f'<div class="inv-line"><span class="muted">Skills</span><span class="mono">{_esc(_inventory_text(inv["skills"], fmt))}</span></div>'
+            f'<div class="inv-line"><span class="muted">MCP configured</span><span class="mono">{_esc(_inventory_text(inv["mcp"], fmt))}</span></div>'
+            f'<div class="inv-line"><span class="muted">MCP observed</span><span class="mono">{_esc(_inventory_text(inv["mcp"]["observed_in_window"], fmt))}</span></div>'
+            f'<div class="inv-line"><span class="muted">User skills</span><span class="mono">{_esc(_inventory_text(inv["skills"], fmt))}</span></div>'
+            f'{plugin_skills}'
             f'<div class="inv-line"><span class="muted">Hooks</span><span class="mono">{_esc(_inventory_text(inv["hooks"], fmt))}</span></div>'
             f'</div>'
         )
     return (
         f'<section class="section"><div class="section-head"><h2>Cold-start inventory</h2>'
-        f'<span>User-level only · excludes {_esc(inventory["excluded"])} · Shared skills: {_esc(shared_text)}</span></div>'
+        f'<span>{_esc(inventory["scope"])} · Shared skills: {_esc(shared_text)}</span></div>'
         f'<div class="grid-inv">{"".join(cards)}</div></section>'
+    )
+
+
+def _render_cold_starts(breakdown: dict, fmt) -> str:
+    rows = []
+    for provider, groups in breakdown.items():
+        for kind in ("model", "project"):
+            for row in groups[f"by_{kind}"]:
+                rows.append(
+                    f'<tr><td>{_provider_dot(provider)}{_esc(provider)}</td><td>{kind}</td>'
+                    f'<td class="mono">{_esc(row[kind])}</td><td class="num">{row["count"]:,}</td>'
+                    f'<td class="num">{_esc(fmt(row["p50_context_tokens"], "p50_context_tokens"))}</td>'
+                    f'<td class="num">{_esc(fmt(row["avg_context_tokens"], "avg_context_tokens"))}</td></tr>'
+                )
+    if not rows:
+        return ""
+    return (
+        '<section class="section"><div class="section-head"><h2>Main-thread cold starts</h2></div>'
+        '<div class="table-wrap"><table><thead><tr><th>Provider</th><th>Group</th><th>Model or project</th>'
+        '<th class="num">Count</th><th class="num">Median tokens</th><th class="num">Mean tokens</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table></div></section>'
     )
 
 
@@ -408,7 +439,8 @@ def _render_errors(report: dict, fmt) -> str:
     summary = (
         f'Tool error rate {fmt(overall["tool_error_rate"], "tool_error_rate")} · '
         f'{overall["friction_errors"]:,} harness · {overall["agent_or_env_errors"]:,} agent/env · '
-        f'{overall["work_external_errors"]:,} work/external · {overall["api_errors"]:,} standalone API'
+        f'{overall["work_external_errors"]:,} work/external · {overall["api_errors"]:,} standalone API · '
+        f'{overall["hook_denials"]:,} hook denials'
     )
     return (
         f'<section class="section"><div class="section-head"><h2>Error &amp; friction attribution</h2>'
@@ -416,6 +448,7 @@ def _render_errors(report: dict, fmt) -> str:
         f'<div class="grid-inv">'
         f'{_render_error_bars("Tool errors by category", attribution["by_category"], "var(--warn)")}'
         f'{_render_error_bars("Friction by category", attribution["friction_by_category"], "var(--bad)")}'
+        f'{_render_error_bars("Top block reasons", attribution["top_block_reasons"], "var(--bad)")}'
         f'{_render_error_bars("Tool errors by tool", attribution["by_tool"], "var(--accent)")}'
         f"</div>{session_table}</section>"
     )
@@ -593,6 +626,7 @@ def render_doctor_html(
             f'<td class="num mono">{_esc(fmt(row["agent_or_env_rate"], "agent_or_env_rate"))}</td>'
             f'<td class="num mono">{_esc(fmt(row["avg_context_tokens"], "avg_context_tokens"))}</td>'
             f'<td class="num mono">{row["main_cold_start_count"]:,}</td>'
+            f'<td class="num mono">{_esc(fmt(row["main_cold_start_p50_context_tokens"], "main_cold_start_p50_context_tokens"))}</td>'
             f'<td class="num mono">{_esc(fmt(row["cache_read_per_tool"], "cache_read_per_tool"))}</td></tr>'
         )
     table = (
@@ -600,7 +634,8 @@ def render_doctor_html(
         '<span>Local telemetry across enabled harnesses</span></div>'
         '<div class="table-wrap"><table><thead><tr><th>Provider</th><th class="num">Threads</th>'
         '<th class="num">Completed</th><th class="num">Friction</th><th class="num">Agent/Env</th>'
-        '<th class="num">Avg Ctx</th><th class="num">Cold</th><th class="num">Cache/Tool</th></tr></thead>'
+        '<th class="num">Avg Ctx</th><th class="num">MainCold</th><th class="num">ColdP50</th>'
+        '<th class="num">Cache/Tool</th></tr></thead>'
         f'<tbody>{"".join(provider_rows)}</tbody></table></div></section>'
     )
 
@@ -610,6 +645,7 @@ def render_doctor_html(
         kpis,
         charts,
         table,
+        _render_cold_starts(report["cold_start_breakdown"], fmt),
         _render_consumption(report, consumption or report.get("consumption_analysis"), fmt),
         _render_findings(findings, fmt),
         _render_threads(threads, fmt),
@@ -643,6 +679,8 @@ def render_delta_html(report: dict, *, format_value=None) -> str:
         )
 
     warnings = []
+    if report.get("at_mode"):
+        warnings.append("Exploratory shifts across 7-day windows can reflect normal changes in workload with the same configuration.")
     if report.get("partial_after"):
         warnings.append("The after window is still open. Duration-sensitive metrics are marked accordingly.")
     if "partial_coverage" in (report.get("before_coverage_status"), report.get("after_coverage_status")):

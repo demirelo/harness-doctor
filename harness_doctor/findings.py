@@ -8,7 +8,7 @@ from datetime import datetime, timedelta, timezone
 from . import __version__
 from .errors import FRICTION
 from .metrics import STRAIN_AVERAGE, STRAIN_PEAK
-from .thresholds import evaluate_consumption, resolve_threshold
+from .thresholds import COLD_P50, evaluate_consumption, resolve_threshold
 
 
 DIAGNOSIS_SCHEMA = "harness-doctor.diagnosis/1"
@@ -17,7 +17,8 @@ CONFIG = {
     "claude-code": {"rules": "$CLAUDE_CONFIG_DIR/CLAUDE.md or ~/.claude/CLAUDE.md",
                     "hooks": "$CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json",
                     "skills": "$CLAUDE_CONFIG_DIR/skills or ~/.claude/skills",
-                    "mcp": "Claude Code user MCP settings"},
+                    "mcp": "~/.claude.json or .mcp.json",
+                    "plugins": "$CLAUDE_CONFIG_DIR/plugins or ~/.claude/plugins"},
     "codex": {"rules": "$CODEX_HOME/AGENTS.md or ~/.codex/AGENTS.md",
               "hooks": "$CODEX_HOME/hooks.json or ~/.codex/hooks.json",
               "skills": "$CODEX_HOME/skills or ~/.codex/skills", "mcp": "$CODEX_HOME/config.toml or ~/.codex/config.toml"},
@@ -29,7 +30,7 @@ SAFETY = "Check ownership, references, and rollback before disabling configurati
 SUMMARY_FIELDS = (
     "sessions", "completed_tool_calls", "friction_rate", "agent_or_env_rate",
     "tool_error_rate", "avg_context_tokens", "main_cold_start_count",
-    "main_cold_start_avg_context_tokens", "main_cold_start_avg_cache_write_tokens", "cache_read_per_tool",
+    "main_cold_start_avg_context_tokens", COLD_P50, "main_cold_start_avg_cache_write_tokens", "cache_read_per_tool",
 )
 
 
@@ -46,7 +47,7 @@ class Lever:
 class Verify:
     metric: str
     command: str
-    earliest_date: str
+    earliest_date: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,6 +70,8 @@ class Finding:
 
     def as_dict(self) -> dict:
         result = asdict(self)
+        culprits = [{key: value for key, value in row.items() if value is not None} for row in self.culprits]
+        result["culprits"] = [row for row in culprits if row]
         for lever in result["levers"]:
             del lever["disables_config"]
         if self.deletion_safety_check is None:
@@ -83,10 +86,11 @@ def _cold_start_lever(paths: dict, inventory: dict, shared: dict, observed: floa
     rules = inventory.get("rules", {}).get("tokens_estimate")
     skills = inventory.get("skills", {}).get("description_tokens_estimate")
     shared_tokens = shared.get("description_tokens_estimate")
-    mcp = inventory.get("mcp", {}).get("count")
-    skill_total = (skills or 0) + (shared_tokens or 0)
+    plugins = inventory.get("plugin_skills", {}).get("description_tokens_estimate")
+    mcp = inventory.get("mcp", {}).get("count") or inventory.get("mcp", {}).get("observed_in_window", {}).get("count")
+    skill_total = sum(value or 0 for value in (skills, shared_tokens, plugins))
     estimated = (rules or 0) + skill_total
-    known = any(value is not None for value in (rules, skills, shared_tokens))
+    known = any(value is not None for value in (rules, skills, shared_tokens, plugins))
     share = round(100 * estimated / observed, 1) if observed and known else None
     if share is not None and share < 25:
         if mcp:
@@ -103,70 +107,95 @@ def _cold_start_lever(paths: dict, inventory: dict, shared: dict, observed: floa
         return Lever(
             "Inspect cold-start sources outside user rules",
             True,
-            "thread settings",
+            paths.get("plugins", paths["rules"]),
             [
                 "Check project configuration, plugins, and built-in prompts loaded on turn 1.",
                 "Compare against a minimal main-thread start.",
             ],
         ), share
     if skill_total and skill_total >= (rules or 0):
-        path = "~/.agents/skills" if (shared_tokens or 0) > (skills or 0) else paths["skills"]
+        path = max(((skills or 0, paths["skills"]), (shared_tokens or 0, "~/.agents/skills"),
+                    (plugins or 0, paths.get("plugins", paths["skills"]))), key=lambda item: item[0])[1]
         return Lever("Test one shorter skill description", True, path,
-                     ["Save a copy. Shorten one description and measure a new main thread."]), share
+                     ["Back up and shorten one description. Measure a fresh thread."]), share
     if rules:
         return Lever("Test one shorter user rule", True, paths["rules"],
                      ["Save a copy. Shorten one rule and measure a new main thread."]), share
     if mcp:
         return Lever("Test one optional MCP server", True, paths["mcp"],
                      ["Back up the settings. Disable one optional server for a controlled trial."], True), share
-    return Lever("Test a minimal main-thread start", True, "thread settings",
+    return Lever("Test a minimal main-thread start", True, paths["rules"],
                  ["Start a new main thread with a short task and measure its first turn."]), share
 
 
-def _cold_start(row: dict, paths: dict, inventory: dict, shared: dict):
-    observed = row["main_cold_start_avg_context_tokens"]
+def _cold_start(row: dict, paths: dict, inventory: dict, shared: dict, breakdown: dict):
+    observed = row[COLD_P50]
     rules = inventory.get("rules", {}).get("tokens_estimate")
-    skills = inventory.get("skills", {}).get("description_tokens_estimate")
+    skills = inventory.get("skills", {})
+    plugins = inventory.get("plugin_skills", {})
     shared_tokens = shared.get("description_tokens_estimate")
     mcp = inventory.get("mcp", {}).get("count")
     lever, share = _cold_start_lever(paths, inventory, shared, observed)
-    culprits = [{"rule_tokens_estimate": rules, "skill_description_tokens_estimate": skills,
+    culprits = [{"rule_tokens_estimate": rules, "user_skill_count": skills.get("count"),
+                 "skill_description_tokens_estimate": skills.get("description_tokens_estimate"),
+                 "plugin_skill_count": plugins.get("count"),
+                 "plugin_description_tokens_estimate": plugins.get("description_tokens_estimate"),
                  "shared_skill_description_tokens_estimate": shared_tokens, "mcp_servers": mcp,
                  "estimated_inventory_pct_of_cold_start": share}]
-    note = "Rule and skill sizes are estimates. MCP server counts give no token estimate for tool schemas."
+    culprits.extend(rows[0] for rows in (breakdown.get("by_model"), breakdown.get("by_project")) if rows)
+    note = "The median uses clean main-thread starts."
     if share is not None and share < 25:
-        note += (" Most cold-start tokens are outside the measured inventory. Built-in prompts, project configuration,"
-                 " plugins, MCP tool schemas and task input can contribute.")
-    return ("cold-start", "Large main-thread cold starts", observed, 45_000, "tokens",
-            row["main_cold_start_context_count"], culprits, lever, "main_cold_start_avg_context_tokens", note)
+        note += (" Most cold-start tokens are outside the measured inventory."
+                 " Built-in prompts, project configuration, plugins, MCP schemas and task input can contribute.")
+    return ("cold-start", "Large main-thread cold starts", observed, "tokens",
+            row["main_cold_start_context_count"], culprits, lever, COLD_P50, note)
 
 
-def _checks(row: dict, sessions: list[dict], paths: dict, inventory: dict, shared: dict):
-    errors = Counter()
+def _provider_errors(sessions: list[dict]) -> tuple[list[dict], dict[str, int]]:
+    errors, reasons = Counter(), Counter()
     for session in sessions:
         errors.update({name: count for name, count in session["error_categories"].items() if name in FRICTION})
-    completed = row["completed_tool_calls"]
+        reasons.update(session["top_block_reasons"])
+    culprits = [{"category": name, "count": count} for name, count in errors.most_common(2)]
+    return culprits, dict(sorted(reasons.items(), key=lambda pair: (-pair[1], pair[0]))[:3])
 
-    yield _cold_start(row, paths, inventory, shared)
-    yield ("tool-errors", "Harness friction", row["friction_rate"], .08, "rate", completed,
-           [{"category": name, "count": count} for name, count in errors.most_common(2)],
-           Lever("Test one targeted tool change", True, "agent tool settings",
-                 ["Check which control caused the error.", "Keep the previous setting for rollback."]),
-           "friction_rate", "Counts harness errors per completed tool call.")
-    yield ("agent-env", "Agent or environment tool failures", row.get("agent_or_env_rate"), .05, "rate", completed,
+
+def _block_lever(reasons: dict, paths: dict) -> Lever:
+    reason = next(iter(reasons), None)
+    if reason in ("bash_var_uncheckable", "bash_cd_before_vcs", "blocked_guard", "shell_syntax_block"):
+        return Lever("Review shell invocation rules", True, paths["hooks"],
+                     ["Check the shell guard for the reported reason. Test a direct command or set the working directory separately."])
+    if reason in ("approval_required", "auto_mode_denial", "permission_denied", "pretooluse_hook_block"):
+        return Lever("Review the recorded hook or permission decision", True, paths["hooks"],
+                     ["Check which rule applied. Request approval when required."])
+    if reason in ("edit_unread_file", "edit_stale_file", "edit_match_failed"):
+        return Lever("Review tool-use instructions for edits", True, paths["rules"],
+                     ["Read the current file and confirm that the edit matches exactly one location."])
+    return Lever("Review tool-use instructions", True, paths["rules"],
+                 ["Use --errors to select one repeated failure. Check the input against the tool requirements."])
+
+
+def _checks(row: dict, sessions: list[dict], paths: dict, inventory: dict, shared: dict, breakdown: dict,
+            error_culprits: list[dict], reasons: dict):
+    completed = row["completed_tool_calls"]
+    yield _cold_start(row, paths, inventory, shared, breakdown)
+    yield ("tool-errors", "Harness friction", row["friction_rate"], "rate", completed,
+           error_culprits + [{"block_reason": reason, "count": count} for reason, count in reasons.items()],
+           _block_lever(reasons, paths), "friction_rate", "Counts harness errors per completed tool call.")
+    yield ("agent-env", "Agent or environment tool failures", row.get("agent_or_env_rate"), "rate", completed,
            [{"agent_or_env_errors": row.get("agent_or_env_errors", 0)}],
-           Lever("Inspect timeout and missing-path failures", True, "agent tool settings",
+           Lever("Inspect timeout and missing-path failures", True, paths["rules"],
                  ["Check top failing tools with --errors and verify paths, working directories, and command timeouts."]),
            "agent_or_env_rate", "Counts timeout and file_not_found tool outcomes per completed call.")
-    yield ("avg-context", "Large average prompt context", row.get("avg_context_tokens"), 250_000, "tokens",
+    yield ("avg-context", "Large average prompt context", row.get("avg_context_tokens"), "tokens",
            row.get("context_count", 0),
            [{"p95_context_tokens": row.get("p95_context_tokens"), "prompt_tokens_sum": row.get("prompt_tokens_sum")}],
-           Lever("Split long tasks into bounded handoffs", True, "thread settings",
+           Lever("Split long tasks into bounded handoffs", True, paths["rules"],
                  ["Start a fresh thread after major phases and keep rule/MCP instructions compact."]),
            "avg_context_tokens", "Mean active context across turns with recorded token usage.")
-    yield ("cache-waste", "High cache reads per tool", row["cache_read_per_tool"], 100_000, "tokens/tool", completed,
+    yield ("cache-waste", "High cache reads per tool", row["cache_read_per_tool"], "tokens/tool", completed,
            [{"cache_read_tokens": row["cache_read_sum"]}],
-           Lever("Test a bounded thread", True, "thread settings",
+           Lever("Test a bounded thread", True, paths["rules"],
                  ["Start a new thread with a short handoff.", "Keep the original thread available."]),
            "cache_read_per_tool", "Workload and tool frequency affect this ratio.")
     sources = Counter(source for session in sessions if session["max_context_share"] is not None
@@ -176,23 +205,22 @@ def _checks(row: dict, sessions: list[dict], paths: dict, inventory: dict, share
     if sources["default"] or sources["inferred"]:
         note += " Capacity estimates use model defaults or inferred tiers where applicable."
     yield ("ctx-bloat", "Threads near their context limit", row["strained_thread_rate"],
-           .20, "rate", row["context_threads"],
+           "rate", row["context_threads"],
            [{"strained_threads": row["strained_threads"], "threads_using_default_capacity": sources["default"],
              "threads_using_inferred_capacity": sources["inferred"]}],
-           Lever("Test a short handoff", True, "thread settings",
+           Lever("Test a short handoff", True, paths["rules"],
                  ["Move one bounded task to a fresh thread.", "Keep the original thread available."]),
            "strained_thread_rate", note)
-    yield ("hook-latency", "Slow hooks", row["hook_latency_p50_ms"], 250, "ms", row["hook_latency_samples"],
+    yield ("hook-latency", "Slow hooks", row["hook_latency_p50_ms"], "ms", row["hook_latency_samples"],
            [{"hook_runs": row["hook_runs"], "hook_denials": row["hook_denials"]}],
            Lever("Pause one optional hook", True, paths["hooks"],
                  ["Back up the settings. Disable one optional hook and time a trial."], True),
            "hook_latency_p50_ms", "The median uses hook runs with a recorded duration.")
-    if row["hook_denials"] >= 3:
-        yield ("hook-denials", "Hooks blocked progress", row["hook_denial_rate"], .03, "rate", row["hook_runs"],
-               [{"hook_denials": row["hook_denials"]}],
-               Lever("Review one hook decision", True, paths["hooks"],
-                     ["Confirm the expected decision.", "Test a reversible change to the input or optional hook."]),
-               "hook_denial_rate", "A denial can be an intended policy decision.")
+    yield ("hook-denials", "Hooks blocked progress", row["hook_denial_rate"], "rate", row["hook_denial_observations"],
+           [{"hook_denials": row["hook_denials"]}],
+           Lever("Review one hook decision", True, paths["hooks"],
+                 ["Confirm the expected decision.", "Test a reversible change to the input or optional hook."]),
+           "hook_denial_rate", "Tool results can record denials when hook logs are unavailable.")
 
 
 def _pace_finding(
@@ -205,6 +233,7 @@ def _pace_finding(
     tomorrow: str,
     earliest: str,
     thresholds: dict | None,
+    reasons: dict,
 ) -> tuple[float, Finding] | None:
     if cons.get("status") not in ("fast", "budget_exceeded"):
         return None
@@ -213,11 +242,11 @@ def _pace_finding(
     quota = cons.get("quota")
     observed = threshold = unit = None
     thr_src, thr_intent = "default", "default"
-    if quota and quota.get("max_pace_ratio") is not None and cons.get("pace_threshold") and quota["max_pace_ratio"] >= cons["pace_threshold"]:
-        observed, threshold, unit = quota["max_pace_ratio"], cons["pace_threshold"], "x"
+    if cons.get("alert_pace_ratio") is not None:
+        observed, threshold, unit = cons["alert_pace_ratio"], cons["pace_threshold"], "x"
         _, thr_src, thr_intent = resolve_threshold(thresholds, provider, "quota_pace_ratio")
-    elif cons.get("burn_vs_baseline") is not None and cons.get("burn_threshold") and cons["burn_vs_baseline"] >= cons["burn_threshold"]:
-        observed, threshold, unit = cons["burn_vs_baseline"], cons["burn_threshold"], "x"
+    elif cons.get("alert_burn_ratio") is not None:
+        observed, threshold, unit = cons["alert_burn_ratio"], cons["burn_threshold"], "x"
         _, thr_src, thr_intent = resolve_threshold(thresholds, provider, "burn_vs_baseline_ratio")
     else:
         for metric_name, key in (("daily_non_cache_tokens", "non_cache_tokens_per_day"),
@@ -227,31 +256,33 @@ def _pace_finding(
             if thr is not None and val is not None and val >= thr:
                 observed, threshold, unit, thr_src, thr_intent = val, thr, "tokens/day", src, intent
                 break
-        if observed is None and quota and quota.get("max_used_percent") is not None:
-            observed, threshold, unit = quota["max_used_percent"], 80.0, "%"
+        if observed is None and quota:
+            if quota.get("limit_hits"):
+                observed, threshold, unit = quota["limit_hits"], 1, "limit hits"
+            elif quota.get("max_used_percent") is not None:
+                observed, threshold, unit = quota["max_used_percent"], 80.0, "%"
 
     if observed is None or threshold is None or unit is None:
         return None
 
     primary_driver = drivers[0] if drivers else None
     if primary_driver == "cold_start_bloat":
-        lever, _ = _cold_start_lever(paths, inventory, shared, row.get("main_cold_start_avg_context_tokens"))
-        verify_metric = "main_cold_start_avg_context_tokens"
+        lever, _ = _cold_start_lever(paths, inventory, shared, row.get(COLD_P50))
+        verify_metric = COLD_P50
     elif primary_driver == "context_cache_thrash":
-        lever = Lever("Test a bounded thread handoff", True, "thread settings",
+        lever = Lever("Test a bounded thread handoff", True, paths["rules"],
                       ["Start a fresh thread with a compact handoff before context size compounds."])
         verify_metric = "cache_read_per_tool"
     elif primary_driver == "retry_churn":
-        lever = Lever("Eliminate recurring tool or environment errors", True, "agent tool settings",
-                      ["Run with --errors to inspect repeated permission, hook, missing-path, or timeout retries."])
+        lever = _block_lever(reasons, paths)
         verify_metric = "friction_rate"
     elif primary_driver == "subagent_fanout":
-        lever = Lever("Tighten subagent delegation scope", True, "thread settings",
+        lever = Lever("Tighten subagent delegation scope", True, paths["rules"],
                       ["Limit concurrent subagent spawning and pass concise scoped briefs."])
         verify_metric = "avg_context_tokens"
     else:
-        lever = Lever("No harness regression detected; activity volume drove consumption", True, "thread settings",
-                      ["Per-call efficiency matches normal bounds. Split deep work or use a lighter model to slow spend."])
+        lever = Lever("Review workload and model choice", True, paths["rules"],
+                      ["Use a lighter model or spread work over more time if you need to reduce quota use."])
         verify_metric = "avg_context_tokens"
 
     titles = {
@@ -279,14 +310,23 @@ def _pace_finding(
     impact = magnitude * weight * min(denom, 100) / 100
     note = ("Harness inefficiency is inflating token burn per turn or tool call." if root_cause == "harness_related"
             else "Both higher activity volume and harness overhead are driving faster consumption." if root_cause == "mixed"
-            else "No harness regression crossed guardrails; higher activity volume drove consumption.")
-    command = f"harness-doctor delta --at {tomorrow} --days 7 --providers {provider} --metric {verify_metric}"
+            else "Consumption can follow workload volume. Check burn per turn and per completed call.")
+    verify = _verify(provider, verify_metric, tomorrow, earliest)
+    if verify_metric == COLD_P50:
+        note += " Compare one fresh first turn before and after the change."
     finding = Finding(
-        "usage-pace", severity, provider, titles[root_cause], observed, threshold, unit, denom, [culprit],
-        [lever], SAFETY if lever.disables_config else None, Verify(verify_metric, command, earliest), note,
+        "usage-pace", severity, provider, titles[root_cause], observed, threshold, unit, denom, [culprit, *({"block_reason": reason, "count": count} for reason, count in reasons.items())],
+        [lever], SAFETY if lever.disables_config else None, verify, note,
         thr_src, thr_intent,
     )
     return impact, finding
+
+
+def _verify(provider: str, metric: str, tomorrow: str, earliest: str) -> Verify:
+    if metric == COLD_P50:
+        return Verify(metric, f"harness-doctor doctor --window 1h --providers {provider}", None)
+    command = f"harness-doctor delta --at {tomorrow} --days 7 --providers {provider} --metric {metric}"
+    return Verify(metric, command, earliest)
 
 
 def diagnose_snapshot(
@@ -307,32 +347,33 @@ def diagnose_snapshot(
         sessions = [session for session in snapshot["sessions"] if session["provider"] == provider]
         prov_inv = inventory.get("by_provider", {}).get(provider, {})
         shared = inventory.get("shared_skills", {})
-        for check in _checks(row, sessions, CONFIG[provider], prov_inv, shared):
-            key, title, observed, threshold, unit, denominator, culprits, lever, metric, note = check
+        errors, reasons = _provider_errors(sessions)
+        breakdown = snapshot.get("cold_start_breakdown", {}).get(provider, {})
+        for check in _checks(row, sessions, CONFIG[provider], prov_inv, shared, breakdown, errors, reasons):
+            key, title, observed, unit, denominator, culprits, lever, metric, note = check
             resolved_thr, thr_src, thr_intent = resolve_threshold(thresholds, provider, metric)
             if resolved_thr is None:
                 continue
             threshold = resolved_thr
-            if thr_src == "default":
-                if key == "agent-env" and (row.get("agent_or_env_errors", 0) < 3 or row.get("completed_tool_calls", 0) < 10):
-                    continue
-                if key == "avg-context" and row.get("context_count", 0) < 10:
-                    continue
-            if observed is None or observed < threshold:
+            minimum = 1 if thr_src == "user" else 10 if key in ("agent-env", "avg-context") else 5
+            if thr_src != "user" and (key == "agent-env" and row.get("agent_or_env_errors", 0) < 3
+                                      or key == "hook-denials" and row["hook_denials"] < 3):
+                continue
+            if denominator < minimum or observed is None or observed < threshold:
                 continue
             magnitude = observed / threshold
             severity = "high" if magnitude >= 2 and denominator >= 20 else "medium"
-            command = f"harness-doctor delta --at {tomorrow} --days 7 --providers {provider} --metric {metric}"
-            verify = Verify(metric, command, earliest)
+            verify = _verify(provider, metric, tomorrow.isoformat(), earliest)
+            if metric == COLD_P50:
+                note += " Compare one fresh first turn before and after the change."
             finding = Finding(key, severity, provider, title, observed, threshold, unit, denominator, culprits,
                               [lever], SAFETY if lever.disables_config else None, verify, note, thr_src, thr_intent)
             impact = magnitude * min(denominator, 100) / 100
-            if key not in strongest or impact > strongest[key][0]:
-                strongest[key] = impact, finding
+            strongest[key, provider] = impact, finding
         pace = _pace_finding(provider, row, consumption["by_provider"].get(provider, {}),
-                             CONFIG[provider], prov_inv, shared, tomorrow.isoformat(), earliest, thresholds)
-        if pace is not None and ("usage-pace" not in strongest or pace[0] > strongest["usage-pace"][0]):
-            strongest["usage-pace"] = pace
+                             CONFIG[provider], prov_inv, shared, tomorrow.isoformat(), earliest, thresholds, reasons)
+        if pace is not None:
+            strongest["usage-pace", provider] = pace
     return [finding for _, finding in sorted(strongest.values(), key=lambda result: -result[0])[:3]]
 
 
@@ -406,6 +447,19 @@ def compact_json(
             if snapshot["by_provider"].get(p, {}).get("turns") or row.get("quota")
         },
     }
+    inventory = snapshot["cold_start_inventory"]
+
+    def limit_names(group: dict, limit: int) -> dict:
+        result = {}
+        for key, value in group.items():
+            if isinstance(value, dict):
+                result[key] = limit_names(value, limit)
+            elif key != "names":
+                result[key] = value
+            elif limit:
+                result[key] = value[:limit]
+        return result
+
     diagnosis = {
         "schema": DIAGNOSIS_SCHEMA,
         "version": __version__,
@@ -416,17 +470,21 @@ def compact_json(
         "headline": _concise(snapshot["overall"]),
         "by_provider": {name: _concise(row) for name, row in snapshot["by_provider"].items()},
         "consumption": compact_cons,
-        "inventory": snapshot["cold_start_inventory"],
+        "inventory": limit_names(inventory, 12) if snapshot["privacy"]["mode"] == "local_labels" else inventory,
         "top_threads": threads.copy(),
         "findings": [finding.as_dict() for finding in findings],
         "recovery": recovery,
     }
+    for key in ("local_sessions", "calibration_notes"):
+        if snapshot.get(key):
+            diagnosis[key] = snapshot[key].copy()
     if expanded:
         errors = snapshot["error_attribution"]
         tools = list(errors["by_tool"].items())
         diagnosis["error_attribution"] = {
             "by_category": errors["by_category"], "by_bucket": errors["by_bucket"],
-            "friction_by_category": errors["friction_by_category"], "api_errors": snapshot["overall"]["api_errors"],
+            "friction_by_category": errors["friction_by_category"], "top_block_reasons": errors["top_block_reasons"],
+            "api_errors": snapshot["overall"]["api_errors"],
             "by_tool": dict(tools[:12]), "other_tool_errors": sum(count for _, count in tools[12:]),
             "top_error_sessions": errors["top_error_sessions"][:3],
         }
@@ -434,16 +492,28 @@ def compact_json(
     def encode() -> str:
         return json.dumps(diagnosis, ensure_ascii=True, separators=(",", ":"), allow_nan=False) + "\n"
 
+    name_limit = 12 if snapshot["privacy"]["mode"] == "local_labels" else 0
     output = encode()
     while len(output.encode("utf-8")) >= DIAGNOSIS_LIMIT:
-        if diagnosis["top_threads"]:
-            diagnosis["top_threads"].pop()
-        elif expanded and diagnosis["error_attribution"]["top_error_sessions"]:
+        if expanded and diagnosis["error_attribution"]["top_error_sessions"]:
             diagnosis["error_attribution"]["top_error_sessions"].pop()
         elif "by_provider" in diagnosis["consumption"]:
             diagnosis["consumption"] = {"calibrated": compact_cons["calibrated"]}
+        elif len(diagnosis.get("local_sessions", [])) > 1:
+            diagnosis["local_sessions"].pop()
+        elif expanded and diagnosis["error_attribution"]["by_tool"]:
+            diagnosis["error_attribution"]["other_tool_errors"] += diagnosis["error_attribution"]["by_tool"].popitem()[1]
+        elif len(diagnosis.get("calibration_notes", [])) > 1:
+            diagnosis["calibration_notes"].pop()
+        elif name_limit:
+            name_limit //= 2
+            diagnosis["inventory"] = limit_names(inventory, name_limit)
+        elif diagnosis["top_threads"]:
+            diagnosis["top_threads"].pop()
         elif diagnosis["findings"]:
             diagnosis["findings"].pop()
+        elif diagnosis.get("local_sessions"):
+            diagnosis.pop("local_sessions")
         else:
             # The fixed keys, bounded provider set, and scalar counters fit on their own.
             diagnosis["coverage"] = {name: {"status": row["status"]} for name, row in coverage.items()}
