@@ -85,15 +85,17 @@ class Finding:
         return result
 
 
-def _cold_start_lever(paths: dict, inventory: dict, shared: dict, observed: float | None) -> tuple[Lever, float | None]:
+def _cold_start_lever(paths: dict, inventory: dict, shared: dict,
+                      observed: float | None, startup: dict | None = None) -> tuple[Lever, float | None]:
     rules = inventory.get("rules", {}).get("tokens_estimate")
     skills = inventory.get("skills", {}).get("description_tokens_estimate")
     shared_tokens = shared.get("description_tokens_estimate")
     plugins = inventory.get("plugin_skills", {}).get("description_tokens_estimate")
     mcp = inventory.get("mcp", {}).get("count") or inventory.get("mcp", {}).get("observed_in_window", {}).get("count")
-    skill_total = sum(value or 0 for value in (skills, shared_tokens, plugins))
+    listed_tokens = (startup or {}).get("p50_initial_skill_tokens_estimate")
+    skill_total = listed_tokens if listed_tokens is not None else sum(value or 0 for value in (skills, shared_tokens, plugins))
     estimated = (rules or 0) + skill_total
-    known = any(value is not None for value in (rules, skills, shared_tokens, plugins))
+    known = any(value is not None for value in (rules, listed_tokens, skills, shared_tokens, plugins))
     share = round(100 * estimated / observed, 1) if observed and known else None
     if share is not None and share < 25:
         if mcp:
@@ -138,17 +140,22 @@ def _cold_start(row: dict, paths: dict, inventory: dict, shared: dict, breakdown
     plugins = inventory.get("plugin_skills", {})
     shared_tokens = shared.get("description_tokens_estimate")
     mcp = inventory.get("mcp", {}).get("count")
-    lever, share = _cold_start_lever(paths, inventory, shared, observed)
+    startup = breakdown.get("observed_startup", {})
+    lever, share = _cold_start_lever(paths, inventory, shared, observed, startup)
     culprits = [{"rule_tokens_estimate": rules, "user_skill_count": skills.get("count"),
                  "skill_description_tokens_estimate": skills.get("description_tokens_estimate"),
                  "plugin_skill_count": plugins.get("count"),
                  "plugin_description_tokens_estimate": plugins.get("description_tokens_estimate"),
                  "shared_skill_description_tokens_estimate": shared_tokens, "mcp_servers": mcp,
                  "estimated_inventory_pct_of_cold_start": share}]
+    if startup:
+        culprits.append(startup)
     culprits.extend(rows[0] for rows in (breakdown.get("by_model"), breakdown.get("by_project")) if rows)
     note = "The median uses clean main-thread starts."
+    if startup.get("p50_initial_skill_tokens_estimate") is not None:
+        note += " The observed skill listing supplies the skill token estimate."
     if share is not None and share < 25:
-        note += (" Most cold-start tokens are outside the measured inventory."
+        note += (" The measured estimates cover a small share of the median."
                  " Built-in prompts, project configuration, plugins, MCP schemas and task input can contribute.")
     return ("cold-start", "Large main-thread cold starts", observed, "tokens",
             row["main_cold_start_context_count"], culprits, lever, COLD_P50, note)
@@ -240,7 +247,7 @@ def _pace_finding(
 ) -> tuple[float, Finding] | None:
     if cons.get("status") not in ("fast", "budget_exceeded"):
         return None
-    root_cause = cons.get("root_cause") or "workload_driven"
+    root_cause = cons.get("root_cause")
     drivers = cons.get("drivers") or []
     quota = cons.get("quota")
     observed = threshold = unit = None
@@ -270,7 +277,8 @@ def _pace_finding(
 
     primary_driver = drivers[0] if drivers else None
     if primary_driver == "cold_start_bloat":
-        lever, _ = _cold_start_lever(paths, inventory, shared, row.get(COLD_P50))
+        lever, _ = _cold_start_lever(paths, inventory, shared, row.get(COLD_P50),
+                                     inventory.get("observed_startup"))
         verify_metric = COLD_P50
     elif primary_driver == "context_cache_thrash":
         lever = Lever("Test a bounded thread handoff", True, paths["rules"],
@@ -288,14 +296,14 @@ def _pace_finding(
                       ["Use a lighter model or spread work over more time if you need to reduce quota use."])
         verify_metric = "avg_context_tokens"
 
-    titles = {
-        "harness_related": "Fast subscription consumption (harness-related)",
-        "mixed": "Fast subscription consumption (mixed)",
-        "workload_driven": "Fast subscription consumption (workload-driven)",
-    }
+    if cons.get("alert_pace_ratio") is not None or unit in ("limit hits", "%"):
+        title = "High observed quota use"
+    else:
+        title = "Elevated daily token volume"
     culprit = {
         "root_cause": root_cause,
-        "drivers": ", ".join(drivers) if drivers else "none",
+        "drivers": ", ".join(drivers) if drivers else None,
+        "total_tokens_per_day": round(cons["tokens_per_day"]) if cons.get("tokens_per_day") is not None else None,
         "non_cache_tokens_per_day": round(cons["non_cache_tokens_per_day"]) if cons.get("non_cache_tokens_per_day") is not None else None,
         "burn_vs_baseline": cons.get("burn_vs_baseline"),
         "volume_vs_baseline": cons.get("volume_vs_baseline"),
@@ -311,14 +319,17 @@ def _pace_finding(
     severity = "high" if cons["status"] == "budget_exceeded" or magnitude >= 2 else "medium"
     weight = 0.7 if root_cause == "workload_driven" else 1.2
     impact = magnitude * weight * min(denom, 100) / 100
-    note = ("Harness inefficiency is inflating token burn per turn or tool call." if root_cause == "harness_related"
-            else "Both higher activity volume and harness overhead are driving faster consumption." if root_cause == "mixed"
-            else "Consumption can follow workload volume. Check burn per turn and per completed call.")
+    note = {
+        "harness_related": "Harness signals coincided with elevated use. Test one change before assigning a cause.",
+        "mixed": "Higher activity and harness signals coincided. A controlled comparison can test their effects.",
+        "workload_driven": "Higher activity coincided with this alert. Compare tokens per turn and per call.",
+    }.get(root_cause, "Compare token volume, activity and quota use over the same window to test possible causes.")
     verify = _verify(provider, verify_metric, tomorrow, earliest)
     if verify_metric == COLD_P50:
         note += " Compare one fresh first turn before and after the change."
     finding = Finding(
-        "usage-pace", severity, provider, titles[root_cause], observed, threshold, unit, denom, [culprit, *({"block_reason": reason, "count": count} for reason, count in reasons.items())],
+        "usage-pace", severity, provider, title, observed, threshold, unit, denom,
+        [culprit, *({"block_reason": reason, "count": count} for reason, count in reasons.items())],
         [lever], SAFETY if lever.disables_config else None, verify, note,
         thr_src, thr_intent,
     )
@@ -432,9 +443,12 @@ def compact_json(
 ) -> str:
     status = snapshot["coverage_status"]
     recovery = snapshot["recovery"]
-    coverage = {provider: {key: value for key, value in row.items()
-                           if status != "observed" or key not in ("roots_logical", "roots_existing")}
-                for provider, row in snapshot["coverage"].items()}
+    coverage = snapshot["coverage"]
+    omitted = []
+
+    def mark(field: str) -> None:
+        if field not in omitted:
+            omitted.append(field)
     if consumption is None:
         consumption = evaluate_consumption(snapshot, None)
     compact_cons = {
@@ -444,6 +458,7 @@ def compact_json(
                 "non_cache_per_day": round(row["non_cache_tokens_per_day"]) if row.get("non_cache_tokens_per_day") is not None else None,
                 "total_per_day": round(row["tokens_per_day"]) if row.get("tokens_per_day") is not None else None,
                 "burn_vs_baseline": row.get("burn_vs_baseline"),
+                **({"volume_vs_baseline": row["volume_vs_baseline"]} if row.get("volume_vs_baseline") is not None else {}),
                 "status": row["status"],
                 **({"root_cause": row["root_cause"]} if row.get("root_cause") else {}),
                 **({"drivers": row["drivers"]} if row.get("drivers") else {}),
@@ -463,8 +478,11 @@ def compact_json(
                 result[key] = limit_names(value, limit)
             elif key != "names":
                 result[key] = value
-            elif limit:
-                result[key] = value[:limit]
+            else:
+                if len(value) > limit:
+                    mark("inventory.names")
+                if limit:
+                    result[key] = value[:limit]
         return result
 
     diagnosis = {
@@ -487,12 +505,19 @@ def compact_json(
             diagnosis[key] = snapshot[key].copy()
     if expanded:
         errors = snapshot["error_attribution"]
-        tools = list(errors["by_tool"].items())
         diagnosis["error_attribution"] = {
             "by_category": errors["by_category"], "by_bucket": errors["by_bucket"],
             "friction_by_category": errors["friction_by_category"], "top_block_reasons": errors["top_block_reasons"],
             "api_errors": snapshot["overall"]["api_errors"],
-            "by_tool": dict(tools[:8]), "other_tool_errors": sum(count for _, count in tools[8:]),
+            "codex_tool_errors": snapshot["by_provider"].get("codex", {}).get("tool_errors", 0),
+            "inner_nonzero_process_exits": errors["inner_nonzero_process_exits"],
+            "inner_nonzero_by_wrapper": errors["inner_nonzero_by_wrapper"],
+            "wrappers_with_nonzero_process_exits": errors["wrappers_with_nonzero_process_exits"],
+            **({key: snapshot["by_provider"]["claude-code"][key]
+                for key in ("hook_runs", "hook_denials", "hook_denial_observations", "hook_denial_rate",
+                            "hook_denial_basis", "stop_hook_runs")}
+               if "claude-code" in snapshot["by_provider"] else {}),
+            "by_tool": errors["by_tool"].copy(), "other_tool_errors": 0,
             "top_error_sessions": [
                 {
                     "provider": row["provider"],
@@ -503,59 +528,78 @@ def compact_json(
                     "api_errors": row["api_errors"],
                     **({"top_category": next(iter(row["error_categories"]))} if row.get("error_categories") else {}),
                 }
-                for row in errors["top_error_sessions"][:3]
+                for row in errors["top_error_sessions"]
             ],
         }
 
     def encode() -> str:
+        if omitted:
+            diagnosis["omitted"] = omitted
         return json.dumps(diagnosis, ensure_ascii=True, separators=(",", ":"), allow_nan=False) + "\n"
 
+    def over_budget() -> bool:
+        # ensure_ascii makes each character one UTF-8 byte.
+        return len(encode()) >= DIAGNOSIS_LIMIT
+
     name_limit = 12 if snapshot["privacy"]["mode"] == "local_labels" else 0
-    diag_keys = ("unreadable_files", "parse_warnings", "invalid_timestamps")
+    while name_limit and over_budget():
+        name_limit //= 2
+        diagnosis["inventory"] = limit_names(inventory, name_limit)
+
+    if over_budget() and diagnosis.pop("calibration_notes", None):
+        mark("calibration_notes")
+    if over_budget():
+        keep = {"status", "unreadable_files", "parse_warnings", "invalid_timestamps"}
+        diagnosis["coverage"] = {
+            name: {key: value for key, value in row.items() if key in keep and (value or key == "status")}
+            for name, row in coverage.items()
+        }
+        if diagnosis["coverage"] != coverage:
+            mark("coverage")
+    for field in ("local_sessions", "top_threads"):
+        while diagnosis.get(field) and over_budget():
+            diagnosis[field].pop()
+            mark(field)
+
+    if expanded:
+        attribution = diagnosis["error_attribution"]
+        if len(attribution["top_error_sessions"]) > 3 and over_budget():
+            del attribution["top_error_sessions"][3:]
+            mark("error_attribution.top_error_sessions")
+        if len(attribution["by_tool"]) > 8 and over_budget():
+            tools = list(attribution["by_tool"].items())
+            attribution["by_tool"] = dict(tools[:8])
+            attribution["other_tool_errors"] = sum(count for _, count in tools[8:])
+            mark("error_attribution.by_tool")
+
+    # Keep measurements and verification commands when a finding's prose exceeds the budget.
+    if over_budget() and diagnosis["findings"]:
+        for finding in diagnosis["findings"]:
+            finding.pop("evidence_note", None)
+            for lever in finding["levers"]:
+                lever.pop("steps", None)
+        mark("findings.prose")
+    while len(diagnosis["findings"]) > 1 and over_budget():
+        diagnosis["findings"].pop()
+        mark("findings")
+
+    if expanded:
+        while len(attribution["top_error_sessions"]) > 1 and over_budget():
+            attribution["top_error_sessions"].pop()
+            mark("error_attribution.top_error_sessions")
+        while len(attribution["by_tool"]) > 1 and over_budget():
+            attribution["other_tool_errors"] += attribution["by_tool"].popitem()[1]
+            mark("error_attribution.by_tool")
+    if over_budget() and diagnosis["findings"]:
+        diagnosis["findings"].clear()
+        mark("findings")
+    if over_budget():
+        diagnosis["inventory"] = {
+            "by_provider": {name: {"observed_startup": row["observed_startup"]}
+                            for name, row in inventory["by_provider"].items() if "observed_startup" in row}
+        }
+        mark("inventory")
     output = encode()
-    while len(output.encode("utf-8")) >= DIAGNOSIS_LIMIT:
-        if name_limit:
-            name_limit //= 2
-            diagnosis["inventory"] = limit_names(inventory, name_limit)
-        elif (status == "observed"
-              and any(key in row for row in diagnosis["coverage"].values() for key in diag_keys)
-              and all(row.get(key, 0) == 0 for row in diagnosis["coverage"].values() for key in diag_keys)):
-            diagnosis["coverage"] = {
-                name: {key: value for key, value in row.items() if key not in diag_keys}
-                for name, row in diagnosis["coverage"].items()
-            }
-        elif status == "observed" and any(len(row) > 1 for row in diagnosis["coverage"].values()):
-            diagnosis["coverage"] = {name: {"status": row["status"]} for name, row in coverage.items()}
-        elif expanded and len(diagnosis["error_attribution"]["top_error_sessions"]) > 1:
-            diagnosis["error_attribution"]["top_error_sessions"].pop()
-        elif expanded and len(diagnosis["error_attribution"]["by_tool"]) > 5:
-            diagnosis["error_attribution"]["other_tool_errors"] += diagnosis["error_attribution"]["by_tool"].popitem()[1]
-        elif len(diagnosis.get("local_sessions", [])) > 1:
-            diagnosis["local_sessions"].pop()
-        elif len(diagnosis.get("calibration_notes", [])) > 1:
-            diagnosis["calibration_notes"].pop()
-        elif len(diagnosis["top_threads"]) > 1:
-            diagnosis["top_threads"].pop()
-        elif expanded and diagnosis["error_attribution"]["top_error_sessions"]:
-            diagnosis["error_attribution"]["top_error_sessions"].pop()
-        elif expanded and diagnosis["error_attribution"]["by_tool"]:
-            diagnosis["error_attribution"]["other_tool_errors"] += diagnosis["error_attribution"]["by_tool"].popitem()[1]
-        elif "by_provider" in diagnosis["consumption"]:
-            diagnosis["consumption"] = {"calibrated": compact_cons["calibrated"]}
-        elif diagnosis["top_threads"]:
-            diagnosis["top_threads"].pop()
-        elif diagnosis["findings"]:
-            diagnosis["findings"].pop()
-        elif diagnosis.get("local_sessions"):
-            diagnosis.pop("local_sessions")
-        elif diagnosis.get("calibration_notes"):
-            diagnosis.pop("calibration_notes")
-        else:
-            # The fixed keys, bounded provider set, and scalar counters fit on their own.
-            diagnosis["coverage"] = {name: {"status": row["status"]} for name, row in coverage.items()}
-            output = encode()
-            break
-        output = encode()
-    if len(output.encode("utf-8")) >= DIAGNOSIS_LIMIT:
+    if len(output) >= DIAGNOSIS_LIMIT:
         raise ValueError("Diagnosis exceeds its output budget")
     return output

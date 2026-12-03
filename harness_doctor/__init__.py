@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 SCHEMA_VERSION = "0.3"
-METRIC_DEFINITIONS_VERSION = "3"
+METRIC_DEFINITIONS_VERSION = "4"
 
 
 def _read_version() -> str:

@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 from harness_doctor.adapters.antigravity import AntigravityAdapter
+from harness_doctor.adapters.base import Window
 from harness_doctor.adapters.claude_code import ClaudeCodeAdapter
 from harness_doctor.adapters.codex import CodexAdapter
 from harness_doctor.metrics import build_snapshot
@@ -586,6 +587,120 @@ class TestWindowAccounting(unittest.TestCase):
         ])
         data = CodexAdapter([self.root]).collect(self.start, self.end)
         self.assertEqual([turn.context_tokens for turn in data.turns], [10, 20, 20, 30, 40, 40])
+
+    def test_codex_delayed_checkpoints_keep_primary_date_and_distinct_repeated_usage(self):
+        midnight = (self.start // 86400 + 1) * 86400
+        usage = {"input_tokens": 200, "cached_input_tokens": 160, "output_tokens": 5}
+
+        def event(offset, kind, **payload):
+            return {"timestamp": midnight + offset, "type": kind, "payload": payload}
+
+        def primary(offset, turn, total):
+            return event(offset, "token_usage_record", turn_id=turn, response_id=f"r{offset}", usage=usage,
+                         thread_token_usage={"total_tokens": total})
+
+        def fallback(offset, total):
+            return event(offset, "event_msg", type="token_count", info={
+                "last_token_usage": usage, "total_token_usage": {"total_tokens": total},
+            })
+
+        self.write("delayed.jsonl", [
+            event(-90, "turn_context", turn_id="a"),
+            primary(-80, "a", 10_200), fallback(-79, 200),
+            primary(-6, "a", 10_400),
+            event(-5, "response_item", type="function_call", name="exec", call_id="tool"),
+            event(39, "response_item", type="function_call_output", call_id="tool", output="ok"),
+            fallback(40, 400), fallback(41, 400),
+            event(42, "turn_context", turn_id="b"),
+            fallback(43, 600),  # A fallback-only response with the same usage.
+            event(44, "turn_context", turn_id="c"),
+            fallback(45, 800), primary(70, "c", 10_800),
+            primary(71, "c", 11_000),
+            fallback(82, 1_200),  # The cumulative step skips the unmatched primary.
+        ])
+        before, after = CodexAdapter([self.root]).collect_windows(
+            Window(midnight - 100, midnight), Window(midnight, midnight + 100),
+        )
+        self.assertEqual([turn.timestamp - midnight for turn in before.turns], [-80, -6])
+        self.assertEqual([turn.timestamp - midnight for turn in after.turns], [43, 70, 71, 82])
+        self.assertEqual(sum(turn.cache_read_tokens for turn in before.turns), 320)
+        self.assertEqual(after.turns[0].tool_call_count, 1)
+
+    def test_claude_stop_summaries_merge_attachments_and_count_blocking_errors(self):
+        def event(offset, kind, **fields):
+            return {"timestamp": self.start + offset, "type": kind, "sessionId": "session", **fields}
+
+        def attachment(offset, kind, **fields):
+            return event(offset, "attachment", attachment={"type": kind, "hookEvent": "Stop",
+                                                           "toolUseID": "stop-run", **fields})
+
+        summary = event(5, "system", subtype="stop_hook_summary", toolUseID="stop-run", hookCount=4,
+                        hookInfos=[{"command": "hidden-hook-command", "durationMs": 40},
+                                   {"command": "hidden-hook-command"}, {"command": "other-command"}],
+                        hookErrors=["private-nonblocking-detail", "private-blocking-detail", "second-block"],
+                        failedHookErrorIndexes=[0], preventedContinuation=True)
+        self.write("hooks.jsonl", [
+            attachment(-1, "hook_success", command="hidden-hook-command", durationMs=40),
+            attachment(2, "hook_non_blocking_error", command="hidden-hook-command", durationMs=5, exitCode=1),
+            attachment(3, "hook_stopped_continuation"),
+            summary, summary,
+            event(9, "user", message={"content": [{"type": "tool_result", "tool_use_id": "different-tool",
+                                                   "is_error": True, "content": "PreToolUse hook error"}]}),
+        ])
+        before, after = ClaudeCodeAdapter([self.root]).collect_windows(
+            Window(self.start - 5, self.start), Window(self.start, self.end),
+        )
+        self.assertEqual(len(before.hooks), 1)
+        self.assertFalse(before.hooks[0].denied)
+        self.assertEqual(len(after.hooks), 3)
+        data = ClaudeCodeAdapter([self.root]).collect(self.start - 5, self.end)
+        report = build_snapshot(data, "105s", self.start - 5, self.end, ["claude-code"])
+        row = report["overall"]
+        self.assertEqual((row["stop_hook_runs"], row["hook_runs"], row["hook_denials"]), (4, 5, 3))
+        self.assertEqual((row["hook_latency_samples"], row["hook_latency_p50_ms"]), (2, 22.5))
+        self.assertAlmostEqual(row["hook_denial_rate"], .6)
+        self.assertNotIn("hidden-hook-command", repr(data.hooks))
+        self.assertNotIn("private-blocking-detail", json.dumps(report))
+
+    def test_codex_code_mode_receipts_measure_inner_exits_separately(self):
+        def item(offset, subtype, call_id, **payload):
+            return {"timestamp": self.start + offset, "type": "response_item",
+                    "payload": {"type": subtype, "call_id": call_id, **payload}}
+
+        def block(value):
+            return {"type": "input_text", "text": value if isinstance(value, str) else json.dumps(value)}
+
+        receipt = {"chunk_id": "private-chunk", "exit_code": 1, "output": "permission denied private stdout",
+                   "wall_time_seconds": .01, "original_token_count": 4}
+        header = block("Script completed\nWall time 0.01 seconds\nOutput:\n")
+        self.write("receipts.jsonl", [
+            item(1, "function_call", "a", name="exec"),
+            item(2, "function_call_output", "a", output=[header, block([
+                {"status": "fulfilled", "value": receipt},
+                {"status": "fulfilled", "value": {**receipt, "exit_code": 2}},
+                {**receipt, "exit_code": 0, "output": json.dumps(receipt)},
+                {"exit_code": 9}, {**receipt, "exit_code": True},
+            ])]),
+            item(3, "function_call", "b", name="wait"),
+            item(4, "function_call_output", "b", output=[header, block(receipt)]),
+            item(4.1, "function_call_output", "b", output=[header, block(receipt)]),
+            item(5, "function_call", "c", name="exec"),
+            item(6, "function_call_output", "c", output=[
+                block("Script failed\nWall time 0.01 seconds\nOutput:"),
+                block({**receipt, "exit_code": 0}), block("Assertion failed"),
+            ]),
+            item(7, "function_call", "d", name="Read"),
+            item(8, "function_call_output", "d", output=[header, block(receipt)]),
+        ])
+        data = CodexAdapter([self.root]).collect(self.start, self.end)
+        report = build_snapshot(data, "100s", self.start, self.end, ["codex"])
+        attr = report["error_attribution"]
+        self.assertEqual(attr["inner_nonzero_process_exits"], 3)
+        self.assertEqual(attr["inner_nonzero_by_wrapper"], {"exec": 2, "wait": 1})
+        self.assertEqual(attr["wrappers_with_nonzero_process_exits"], 2)
+        self.assertEqual(report["overall"]["tool_errors"], 1)
+        self.assertEqual(report["overall"]["friction_errors"], 0)
+        self.assertNotIn("private stdout", json.dumps(report))
 
     def test_incomplete_final_jsonl_record_does_not_degrade_coverage(self):
         path = self.root / "live.jsonl"

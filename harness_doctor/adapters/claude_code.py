@@ -3,14 +3,108 @@
 from __future__ import annotations
 
 import os
+from collections import defaultdict
+from dataclasses import dataclass, replace
 
 from ..errors import tool_outcome
-from ..models import HookMetric, PendingCall, TurnMetric
+from ..models import HookMetric, PendingCall, StartupAttachment, TurnMetric
 from ..privacy import hook_label, model_label, pseudonymize
 from .base import Adapter, config_root, extract_text_snippet, mapping, nonnegative_float, number, objects
 
 
-HOOK_RUNS = ("hook_success", "hook_blocking_error", "hook_non_blocking_error", "hook_denied")
+HOOK_RUNS = ("hook_success", "hook_blocking_error", "hook_non_blocking_error", "hook_denied",
+             "hook_error_during_execution")
+STOP_EVENTS = ("Stop", "SubagentStop")
+
+
+def _id(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _startup_attachment(attachment: dict, timestamp: float) -> StartupAttachment | None:
+    kind = attachment.get("type")
+    if kind == "skill_listing" and attachment.get("isInitial") is True:
+        count, content = attachment.get("skillCount"), attachment.get("content")
+        return StartupAttachment(
+            timestamp, initial_skills=number(count) if type(count) is int and count >= 0 else None,
+            skill_tokens_estimate=len(content) // 4 if isinstance(content, str) else None,
+        )
+    if kind == "prompt_snapshot":
+        raw = attachment.get("systemPrompt")
+        parts = [item for item in raw if isinstance(item, str)] if isinstance(raw, list) else []
+        tools = attachment.get("tools")
+        if not isinstance(tools, list):
+            tools = attachment.get("leadingTools")
+        return StartupAttachment(timestamp, prompt_parts=len(parts), prompt_chars=sum(map(len, parts)),
+                                 tool_definitions=len(tools) if isinstance(tools, list) else 0)
+    return None
+
+
+def _denied(record: dict) -> bool:
+    kind = record.get("type")
+    return kind not in ("hook_non_blocking_error", "hook_error_during_execution") and (
+        kind in ("hook_blocking_error", "hook_denied")
+        or record.get("denied") is True or record.get("exitCode") in (2, "2")
+    )
+
+
+@dataclass(slots=True)
+class StopSummary:
+    timestamp: float
+    event: str
+    count: int
+    infos: list[tuple[str, float | None, bool]]
+    denials: int
+
+
+def _stop_summary(record: dict, timestamp: float, event: str, salt: str) -> StopSummary:
+    infos = [(pseudonymize("cmd", command, salt, 24) if (command := _id(info.get("command"))) else "",
+              nonnegative_float(info.get("durationMs")), _denied(info))
+             for info in objects(record.get("hookInfos"))]
+    count = max(min(number(record.get("hookCount")), 10_000), len(infos))
+    errors, failed = record.get("hookErrors"), record.get("failedHookErrorIndexes")
+    denials = int(record.get("preventedContinuation") is True)
+    if isinstance(errors, list) and isinstance(failed, list):
+        # Claude indexes nonblocking failures in hookErrors. The remaining
+        # entries describe blocking errors. A stop decision can overlap them.
+        nonblocking = {i for i in failed if type(i) is int and 0 <= i < len(errors)}
+        denials = max(denials, len(errors) - len(nonblocking))
+    return StopSummary(timestamp, event, count, infos, denials)
+
+
+def _stop_runs(summary: StopSummary, run_id: str, attachments: list[tuple[str, HookMetric]],
+               decisions: list[HookMetric]) -> list[HookMetric]:
+    runs = []
+    summary_only = set()
+    unmatched = attachments.copy()
+    for index in range(summary.count):
+        command, duration, denied = summary.infos[index] if index < len(summary.infos) else ("", None, False)
+        # A Stop invocation can run the same command more than once. Match
+        # each receipt once, preferring the same duration for repeated commands.
+        matches = [i for i, (name, hook) in enumerate(unmatched)
+                   if (command == name if command else duration is not None and duration == hook.duration_ms)]
+        match = min(matches, key=lambda i: unmatched[i][1].duration_ms != duration) if matches else None
+        if match is None and not command and unmatched and len(unmatched) == summary.count - index:
+            match = 0
+        receipt = unmatched.pop(match)[1] if match is not None else None
+        if receipt is None:
+            summary_only.add(index)
+        if receipt and duration is None:
+            duration = receipt.duration_ms
+        runs.append(HookMetric(receipt.timestamp if receipt else summary.timestamp, summary.event,
+                               receipt.hook_name if receipt else "unknown", duration,
+                               denied or bool(receipt and receipt.denied), run_id, (run_id, index)))
+    runs.extend(hook for _, hook in unmatched)
+    if not runs:
+        return decisions
+    # A decision attachment can also describe a run in the summary.
+    missing_denials = max(summary.denials, len(decisions)) - sum(hook.denied for hook in runs)
+    if missing_denials > 0:
+        candidates = sorted((index for index, hook in enumerate(runs) if not hook.denied),
+                            key=lambda index: index not in summary_only)
+        for index in candidates[:missing_denials]:
+            runs[index] = replace(runs[index], denied=True)
+    return runs
 
 
 class ClaudeCodeAdapter(Adapter):
@@ -34,6 +128,10 @@ class ClaudeCodeAdapter(Adapter):
         completed = set()
         carried = set()
         began = set()
+        stop_summaries = {}
+        stop_attachments = defaultdict(list)
+        stop_decisions = defaultdict(list)
+        seen_hook_records = set()
         file_first = None
         for index, (record, ts) in enumerate(records):
             if ts is not None:
@@ -105,25 +203,65 @@ class ClaudeCodeAdapter(Adapter):
                         completed.add(call_id)
                     message = extract_text_snippet(block.get("content"))
                     category = tool_outcome(block, message, call.name)
-                    window.complete(owner, call, ts, category, message)
-            elif window.contains(ts):
-                if kind == "system" and subtype == "api_error":
-                    session.api_errors.append(ts)
-                elif kind == "system" and subtype in ("compact_boundary", "microcompact_boundary"):
-                    session.compactions.append(ts)
+                    hook_call_id = (pseudonymize("call", call_id, self.salt, 24)
+                                    if call_id and category == "hook_denial" else "")
+                    window.complete(owner, call, ts, category, message, hook_call_id=hook_call_id)
+            elif ts is not None:
+                if kind == "system" and subtype == "stop_hook_summary":
+                    raw_id = _id(record.get("toolUseID")) or _id(record.get("uuid"))
+                    run_id = pseudonymize("stop", raw_id or f"{path}:{index}", self.salt, 24)
+                    event = "SubagentStop" if session.kind == "subagent" else "Stop"
+                    stop_summaries.setdefault((group, run_id), _stop_summary(record, ts, event, self.salt))
                 elif kind == "attachment" or kind in HOOK_RUNS:
                     attachment = mapping(record.get("attachment")) if kind == "attachment" else record
                     hook_type = attachment.get("type")
+                    uuid = _id(record.get("uuid"))
+                    if hook_type in ("skill_listing", "prompt_snapshot") and window.contains(ts):
+                        if startup := _startup_attachment(attachment, ts):
+                            key = pseudonymize("attach", uuid or f"{path}:{index}", self.salt, 24)
+                            session.startup_attachments.setdefault(key, startup)
                     if hook_type == "hook_additional_context":
                         continue
-                    if hook_type in HOOK_RUNS or "exitCode" in attachment or "durationMs" in attachment:
-                        denied = hook_type != "hook_non_blocking_error" and (
-                            hook_type in ("hook_blocking_error", "hook_denied")
-                            or attachment.get("denied") is True or attachment.get("exitCode") in (2, "2")
-                        )
-                        session.hooks.append(HookMetric(ts, hook_label(attachment.get("hookEvent"), self.salt),
-                                                        hook_label(attachment.get("hookName"), self.salt),
-                                                        nonnegative_float(attachment.get("durationMs")), denied))
+                    decision = hook_type == "hook_stopped_continuation"
+                    if decision or hook_type in HOOK_RUNS or "exitCode" in attachment or "durationMs" in attachment:
+                        identity = (pseudonymize("hook", uuid, self.salt, 24), 0) if uuid else None
+                        if identity in seen_hook_records:
+                            continue
+                        if identity is not None:
+                            seen_hook_records.add(identity)
+                        event = hook_label(attachment.get("hookEvent"), self.salt)
+                        raw_id = _id(attachment.get("toolUseID")) or _id(record.get("toolUseID"))
+                        call_id = pseudonymize("call", raw_id, self.salt, 24) if raw_id else ""
+                        hook = HookMetric(ts, event, hook_label(attachment.get("hookName"), self.salt),
+                                          nonnegative_float(attachment.get("durationMs")),
+                                          decision or _denied(attachment), call_id, identity)
+                        if event in STOP_EVENTS and raw_id:
+                            run_id = pseudonymize("stop", raw_id, self.salt, 24)
+                            if decision:
+                                stop_decisions[group, run_id].append(hook)
+                            else:
+                                command = _id(attachment.get("command"))
+                                key = pseudonymize("cmd", command, self.salt, 24) if command else ""
+                                stop_attachments[group, run_id].append((key, hook))
+                        elif window.contains(ts):
+                            session.hooks.append(hook)
+                elif window.contains(ts) and kind == "system":
+                    if subtype == "api_error":
+                        session.api_errors.append(ts)
+                    elif subtype in ("compact_boundary", "microcompact_boundary"):
+                        session.compactions.append(ts)
+
+        stop_groups = dict.fromkeys((*stop_summaries, *stop_attachments, *stop_decisions))
+        for group, run_id in stop_groups:
+            key = group, run_id
+            receipts, decisions = stop_attachments.get(key, []), stop_decisions.get(key, [])
+            summary = stop_summaries.get(key)
+            if summary is None and receipts and decisions:
+                summary = StopSummary(decisions[0].timestamp, decisions[0].hook_event, 0, [], 0)
+            hooks = _stop_runs(summary, run_id, receipts, decisions) if summary else [
+                *(hook for _, hook in receipts), *decisions,
+            ]
+            sessions[group].hooks.extend(hook for hook in hooks if window.contains(hook.timestamp))
 
         for (group, message_id), turn in turns.items():
             if turn.context_tokens or turn.output_tokens or turn.tool_call_count:

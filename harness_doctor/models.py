@@ -38,6 +38,9 @@ class ToolMetric:
     error_category: str | None
     started_at: float | None = None
     block_reason: str | None = None
+    inner_nonzero_exits: int = 0
+    process_wrapper: str | None = None
+    hook_call_id: str = ""
 
     @property
     def is_error(self) -> bool:
@@ -51,12 +54,25 @@ class HookMetric:
     hook_name: str
     duration_ms: float | None
     denied: bool
+    tool_use_id: str = ""
+    identity: tuple[str, int] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class StartupAttachment:
+    timestamp: float
+    initial_skills: int | None = None
+    skill_tokens_estimate: int | None = None
+    prompt_parts: int | None = None
+    prompt_chars: int = 0
+    tool_definitions: int = 0
 
 
 @dataclass(slots=True)
 class PendingCall:
     timestamp: float | None
     name: str
+    process_wrapper: str | None = None
 
 
 @dataclass(slots=True)
@@ -93,11 +109,13 @@ class Session:
     kind: str = "main"
     usage: list[UsageMetric] = field(default_factory=list)
     quota_samples: list[QuotaSample] = field(default_factory=list)
+    startup_attachments: dict[str, StartupAttachment] = field(default_factory=dict)
     identified_turns: dict[str, TurnMetric] = field(default_factory=dict)
     project_path: Path | None = None
 
     def active(self) -> bool:
-        return any((self.turns, self.tools, self.pending, self.hooks, self.compactions, self.api_errors))
+        return any((self.turns, self.tools, self.pending, self.hooks, self.compactions, self.api_errors,
+                    self.startup_attachments))
 
     def merge(self, other: "Session") -> None:
         if other.kind == "subagent":
@@ -114,11 +132,13 @@ class Session:
         self.turns.extend(other.turns)
         self.tools.extend(other.tools)
         self.pending.extend(other.pending)
-        self.hooks.extend(other.hooks)
+        hook_ids = {hook.identity for hook in self.hooks if hook.identity is not None}
+        self.hooks.extend(hook for hook in other.hooks if hook.identity not in hook_ids)
         self.compactions.extend(other.compactions)
         self.api_errors.extend(other.api_errors)
         self.usage.extend(other.usage)
         self.quota_samples.extend(other.quota_samples)
+        self.startup_attachments.update(other.startup_attachments)
         for identity, turn in other.identified_turns.items():
             self.add_identified_turn(identity, turn)
 

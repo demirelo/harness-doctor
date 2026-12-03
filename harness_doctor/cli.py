@@ -26,6 +26,7 @@ from .privacy import (
 from .report_html import render_delta_html, render_doctor_html
 from .thresholds import (
     COLD_P50,
+    CONSUMPTION_SIGNALS,
     apply_overrides,
     calibrate_profile,
     default_thresholds_path,
@@ -282,16 +283,20 @@ def _doctor_text(
         for provider, crow in active_cons:
             nc = _format(crow.get("non_cache_tokens_per_day"), "_per_day")
             tot = _format(crow.get("tokens_per_day"), "_per_day")
-            parts = [f"{nc} non-cache/day", f"{tot} total/day"]
-            if crow.get("burn_vs_baseline") is not None:
-                parts.append(f"{crow['burn_vs_baseline']:.2f}x baseline")
+            parts = [f"{nc} non-cache tokens/active day", f"{tot} total tokens/active day"]
+            for key, label in (("non_cache_vs_baseline", "non-cache tokens"), ("total_vs_baseline", "total tokens"),
+                               ("volume_vs_baseline", "activity")):
+                if crow.get(key) is not None:
+                    parts.append(f"{crow[key]:.2f}x {label} baseline")
             if quota := crow.get("quota"):
-                slot = next(iter(quota["slots"].values()))
-                q_txt = f"{slot['used_percent']:.1f}% of {slot['window_hours']:g}h quota"
-                if slot.get("pace_ratio") is not None:
-                    q_txt += f" ({slot['pace_ratio']:.2f}x pace)"
-                parts.append(q_txt)
-            st_lbl = crow["status"] if not crow.get("root_cause") else f"{crow['status']}: {crow['root_cause']}"
+                for slot in quota["slots"].values():
+                    q_txt = f"{slot['used_percent']:.1f}% of {slot['window_hours']:g}h quota"
+                    if slot.get("pace_ratio") is not None:
+                        q_txt += f" ({slot['pace_ratio']:.2f}x pace)"
+                    parts.append(q_txt)
+            st_lbl = crow["status"]
+            if signal := CONSUMPTION_SIGNALS.get(crow.get("root_cause")):
+                parts.append(signal)
             st_style = ("red",) if crow["status"] == "budget_exceeded" else ("yellow",) if crow["status"] == "fast" else ("green",)
             print(f"  {provider:<13}  {' · '.join(parts)} · {_paint(st_lbl, *st_style, color=color)}")
     if findings:
@@ -311,7 +316,8 @@ def _doctor_text(
         for culprit in finding.culprits:
             details = ", ".join(
                 f"{key.replace('_', ' ')} {_format(value)}{'%' if value is not None and '_pct' in key else ''}"
-                if value is None or isinstance(value, (int, float)) else f"{key} {value}"
+                if value is None or isinstance(value, (int, float))
+                else CONSUMPTION_SIGNALS.get(value, value) if key == "root_cause" else f"{key} {value}"
                 for key, value in culprit.items()
             )
             print(f"    {_paint('Measured:', 'dim', color=color)} {details}")
@@ -354,6 +360,14 @@ def _doctor_text(
               f" · MCP observed {_inventory_count(inv['mcp']['observed_in_window'])}"
               f" · User skills {_inventory_count(inv['skills'])}{plugins}"
               f" · Hooks {_inventory_count(inv['hooks'])}")
+        if startup := inv.get("observed_startup"):
+            if startup["initial_skill_samples"]:
+                print(f"  {provider:<13}  Initial skill listings ({startup['initial_skill_samples']:,})"
+                      f" · Median {_format(startup['p50_initial_skill_count'])} skills"
+                      f" · ~{_format(startup['p50_initial_skill_tokens_estimate'])} tokens")
+            if startup["prompt_snapshots"]:
+                print(f"  {provider:<13}  Prompt snapshots ({startup['prompt_snapshots']:,})"
+                      f" · Median {_format(startup['p50_system_prompt_chars'])} system prompt characters")
     if expanded:
         attribution = report["error_attribution"]
         row = report["overall"]
@@ -362,6 +376,17 @@ def _doctor_text(
               f"{row['friction_errors']:,} harness · {row['agent_or_env_errors']:,} agent/environment · "
               f"{row['work_external_errors']:,} work/external · {row['api_errors']:,} standalone API errors"
               f" · {row['hook_denials']:,} hook denials")
+        if codex := report["by_provider"].get("codex"):
+            print(f"  Codex tool failures {codex['tool_errors']:,} · Inner nonzero process exits "
+                  f"{attribution['inner_nonzero_process_exits']:,} · "
+                  f"Affected wrappers {attribution['wrappers_with_nonzero_process_exits']:,}")
+            if by_wrapper := attribution["inner_nonzero_by_wrapper"]:
+                print("  Inner exits by wrapper " + ", ".join(f"{name} ({count})" for name, count in by_wrapper.items()))
+        if (claude := report["by_provider"].get("claude-code")) and claude["hook_runs"]:
+            print(f"  Claude Code hook denials {claude['hook_denials']:,} / "
+                  f"{claude['hook_denial_observations']:,} observations "
+                  f"({_format(claude['hook_denial_rate'], 'hook_denial_rate')})"
+                  f" · {claude['stop_hook_runs']:,} Stop hook runs")
         for key, title in (("by_category", "Tool errors by category"), ("friction_by_category", "Friction by category"),
                            ("top_block_reasons", "Top block reasons"), ("by_tool", "Tool errors by tool")):
             pairs = ", ".join(f"{name} ({count})" for name, count in attribution[key].items()) or "none"
@@ -604,6 +629,9 @@ def _run(args) -> int:
             providers, args.max_rule_lines, data, salt, duration_hours=report["window"]["duration_hours"],
             cold_p50={provider: row[COLD_P50] for provider, row in report["by_provider"].items()}, labels=labels,
         )
+        for provider, groups in report["cold_start_breakdown"].items():
+            if startup := groups.get("observed_startup"):
+                report["cold_start_inventory"]["by_provider"][provider]["observed_startup"] = startup
         thresholds_saved = False
         if args.calibrate:
             profile, cal_notes = calibrate_profile(report, profile)

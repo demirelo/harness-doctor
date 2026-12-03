@@ -102,13 +102,14 @@ class Window:
 
     def complete(
         self, session: Session, call: PendingCall, timestamp: float | None, category: str | None,
-        diagnostic: str = "",
+        diagnostic: str = "", *, inner_nonzero_exits: int = 0, hook_call_id: str = "",
     ) -> None:
         if self.contains(timestamp):
             elapsed = (timestamp - call.timestamp) * 1000 if call.timestamp is not None else -1
             duration = round(elapsed, 2) if 0 <= elapsed <= 900_000 else None
             session.tools.append(ToolMetric(timestamp, call.name, duration, category, call.timestamp,
-                                            block_reason(diagnostic, category)))
+                                            block_reason(diagnostic, category), inner_nonzero_exits,
+                                            call.process_wrapper, hook_call_id))
         elif timestamp is None or timestamp >= self.until:
             self.pending(session, call)
 
@@ -245,6 +246,8 @@ class Adapter:
             compactions=[ts for ts in session.compactions if window.contains(ts)],
             api_errors=[ts for ts in session.api_errors if window.contains(ts)],
             usage=[event for event in session.usage if window.contains(event.timestamp)],
+            startup_attachments={key: event for key, event in session.startup_attachments.items()
+                                 if window.contains(event.timestamp)},
             identified_turns={key: replace(turn) for key, turn in session.identified_turns.items()},
         )
 

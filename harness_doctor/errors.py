@@ -71,6 +71,54 @@ FAILURE_HEAD = re.compile(
 XML_WRAPPERS = re.compile(r"^\s*(?:</?[\w.-]+(?:\s+[^<>]*)?>\s*)+")
 WRAPPED_FAILURE = re.compile(r"^\s*<tool_use_error(?:[>\s])", re.IGNORECASE)
 POLL_TIMEOUT = re.compile(r"\b(?:timed?[_ -]?out|timeout|deadline exceeded)\b", re.IGNORECASE)
+CODE_MODE_HEADER = re.compile(
+    r"Script (?:completed|failed|running with cell ID [^\r\n]+)\r?\n"
+    r"Wall time [0-9.]+ seconds\r?\nOutput:\s*"
+)
+
+
+def _process_exit_counts(value: object) -> tuple[int, int]:
+    if not isinstance(value, str) or not value.lstrip().startswith(("{", "[")):
+        return 0, 0
+    try:
+        value = json.loads(value)
+    except (ValueError, RecursionError):
+        return 0, 0
+    count, nonzero = 0, 0
+    pending = [value]
+    while pending:
+        receipt = pending.pop()
+        if (isinstance(receipt, dict) and type(receipt.get("exit_code")) is int
+                and isinstance(receipt.get("chunk_id"), str)
+                and type(receipt.get("wall_time_seconds")) in (int, float)
+                and type(receipt.get("original_token_count")) is int
+                and isinstance(receipt.get("output"), str)):
+            count += 1
+            nonzero += receipt["exit_code"] != 0
+        elif isinstance(receipt, list):
+            pending.extend(receipt)
+        elif isinstance(receipt, dict):
+            pending.extend(receipt.values())
+    return count, nonzero
+
+
+def code_mode_receipts(output: object) -> tuple[int, list] | None:
+    """Separate Codex code-mode process receipts from wrapper diagnostics."""
+    if not isinstance(output, list) or not output or not isinstance(output[0], dict):
+        return None
+    header = output[0].get("text")
+    if not isinstance(header, str) or not CODE_MODE_HEADER.fullmatch(header):
+        return None
+    nonzero = 0
+    diagnostics = [output[0]]
+    for block in output[1:]:
+        if isinstance(block, dict) and block.get("type") in ("input_text", "output_text", "text"):
+            count, exits = _process_exit_counts(block.get("text"))
+            if count:
+                nonzero += exits
+                continue
+        diagnostics.append(block)
+    return nonzero, diagnostics
 
 
 def _diagnostic(text: str) -> str:

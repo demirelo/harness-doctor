@@ -256,12 +256,37 @@ class DeltaTests(unittest.TestCase):
         self.assertNotIn("private-canary", json.dumps(loaded))
         rows = {row["metric"]: row for row in compute_delta(loaded, after)["overall"]}
         self.assertEqual(rows["friction_rate"]["reason"], "metric_definitions_changed")
-        self.assertEqual(rows["avg_context_tokens"]["verdict"], "moved")
+        self.assertEqual(rows["avg_context_tokens"]["reason"], "metric_definitions_changed")
         self.assertEqual(rows["main_cold_start_avg_context_tokens"]["reason"], "schema_version_mismatch")
         self.assertEqual(rows["main_cold_start_avg_context_tokens"]["verdict"], "not_comparable")
         self.assertIsNone(rows["main_cold_start_avg_context_tokens"]["before"])
         self.assertEqual(rows["agent_or_env_rate"]["reason"], "schema_version_mismatch")
         self.assertEqual(rows["tool_latency_p50_ms"]["reason"], "metric_unavailable")
+        older = {**after, "metric_definitions_version": "3"}
+        old_rows = {row["metric"]: row for row in compute_delta(loaded, older)["overall"]}
+        self.assertEqual(old_rows["avg_context_tokens"]["verdict"], "moved")
+
+    def test_v4_delta_withholds_only_metrics_changed_for_each_provider(self):
+        session = Session("sess_cc", "proj_cc", hooks=[HookMetric(START + 1, "Stop", "Stop", 15, False)])
+        data = CollectedData({("claude-code", session.session_hash): session},
+                             {"claude-code": Coverage([], status="observed")})
+        claude = build_snapshot(data, "6d", START, START + 6 * DAY, ["claude-code"])
+        codex = snapshot(START)
+        for report, blocked, unchanged in (
+            (claude, ("hook_latency_p50_ms", "hook_denial_rate"), ("avg_context_tokens", "friction_rate")),
+            (codex, ("avg_context_tokens", "p95_context_tokens", "cache_hit_ratio", "cache_read_per_tool",
+                     "cache_write_per_tool", "strained_thread_rate"),
+             ("hook_denial_rate", "friction_rate", "tool_latency_p50_ms")),
+        ):
+            old = {**report, "metric_definitions_version": "3"}
+            result = compute_delta(old, report)
+            for scoped in [result["overall"], *result["by_provider"].values()]:
+                rows = {row["metric"]: row for row in scoped}
+                for key in blocked:
+                    self.assertEqual((rows[key]["verdict"], rows[key]["reason"]),
+                                     ("not_comparable", "metric_definitions_changed"), key)
+                for key in unchanged:
+                    self.assertNotEqual(rows[key]["reason"], "metric_definitions_changed", key)
 
     def test_single_pass_delta_and_frozen_stale_file_parity(self):
         pivot = datetime(2026, 1, 2, tzinfo=timezone.utc).timestamp()
@@ -517,7 +542,9 @@ class DeltaTests(unittest.TestCase):
         self.assertAlmostEqual(codex_cons["quota_pace"], 2.0)
         pace = next(f for f in compact["findings"] if f["id"] == "usage-pace")
         self.assertEqual(pace["observed"], 2.0)
-        self.assertEqual(pace["culprits"][0]["root_cause"], "workload_driven")
+        self.assertNotIn("root_cause", pace["culprits"][0])
+        self.assertEqual(pace["title"], "High observed quota use")
+        self.assertNotIn("omitted", compact)
 
     def test_calibrate_and_set_override_thresholds_and_detect_harness_vs_workload_burn(self):
         claude_dir = self.home / "claude_cfg"
@@ -647,6 +674,35 @@ class DeltaTests(unittest.TestCase):
         updated, _ = calibrate_profile(baseline, manual)
         self.assertEqual(updated["thresholds"]["by_provider"]["codex"]["friction_rate"]["value"], .4)
 
+    def test_rolling_calibration_weights_partial_utc_dates_and_excludes_idle_dates(self):
+        since = START + DAY / 4
+        until = since + 7 * DAY
+        for idle in (False, True):
+            with self.subTest(idle=idle):
+                session = Session("sess_rolling", "proj")
+                for day in range(8):
+                    if idle and day == 4:
+                        continue
+                    timestamp = START + day * DAY + (DAY / 4 if day == 0 else 0)
+                    for n in range(14):
+                        session.turns.append(TurnMetric(timestamp + n, "gpt-5", 99, 50, 0, 1))
+                        session.tools.append(ToolMetric(timestamp + n, "Read", 25, None))
+                session.tools.append(ToolMetric(until - DAY / 4 - DAY * 3 + 100, "Read", 25, None))
+                data = CollectedData({("codex", "sess_rolling"): session},
+                                     {"codex": Coverage([], status="observed")})
+                report = build_snapshot(data, "7d", since, until, ["codex"])
+                self.assertEqual(len(report["daily"]["overall"]), 8)
+                cons = report["consumption"]["by_provider"]["codex"]
+                profile, _ = calibrate_profile(report)
+                assessed = evaluate_consumption(report, profile)["by_provider"]["codex"]
+                self.assertEqual(cons["active_day_equivalents"], 6 if idle else 7)
+                self.assertEqual(cons["turns_per_day"], round((98 if idle else 112) / (6 if idle else 7), 2))
+                if idle:
+                    self.assertEqual(cons["calls_per_day"], cons["turns_per_day"])
+                self.assertEqual([assessed[key] for key in ("burn_vs_baseline", "total_vs_baseline",
+                                                            "non_cache_vs_baseline", "volume_vs_baseline")],
+                                 [1.0, 1.0, 1.0, 1.0])
+
     def test_consumption_requires_active_day_peak_and_gates_pace_per_slot(self):
         current = snapshot(START, days=1, count=259, context=18_000)
         row = current["by_provider"]["codex"]
@@ -722,6 +778,8 @@ class DeltaTests(unittest.TestCase):
         threads = top_threads(snap)
         self.assertEqual(len(findings), 3)
         self.assertEqual(len(threads), 3)
+        snap["calibration_notes"] = ["Long calibration note " * 600] * 3
+        snap["local_sessions"] = [{"session_hash": str(n), "transcript_path": "long-path" * 1_000} for n in range(3)]
 
         raw = compact_json(snap, findings, threads, expanded=True, consumption=consumption)
         self.assertLess(len(raw.encode("utf-8")), 8000)
@@ -729,5 +787,8 @@ class DeltaTests(unittest.TestCase):
         self.assertEqual(set(compact["consumption"]["by_provider"]), set(providers))
         attr = compact["error_attribution"]
         self.assertTrue(attr["by_tool"])
+        self.assertTrue(attr["top_error_sessions"])
+        self.assertTrue({"calibration_notes", "local_sessions"} <= set(compact["omitted"]))
+        self.assertNotIn("consumption.by_provider", compact["omitted"])
         self.assertEqual(attr["top_block_reasons"]["bash_var_uncheckable"], 48)
         self.assertEqual(attr["top_block_reasons"]["approval_required"], 96)

@@ -8,6 +8,7 @@ from . import __version__
 from .delta import METRICS
 from .findings import Finding
 from .privacy import HTML_REPORT_MARKER
+from .thresholds import CONSUMPTION_SIGNALS
 
 RATE_FIELDS = {metric.name for metric in METRICS if metric.kind == "rate"}
 PROVIDER_COLORS = {
@@ -272,7 +273,9 @@ def _render_findings(findings: list[Finding], fmt) -> str:
         chips = []
         for culprit in finding.culprits:
             for key, value in culprit.items():
-                label = key.replace("_", " ")
+                label = "signal" if key == "root_cause" else key.replace("_", " ")
+                if key == "root_cause":
+                    value = CONSUMPTION_SIGNALS.get(value)
                 if value is None or isinstance(value, (int, float)):
                     rendered = fmt(value) + ("%" if value is not None and "_pct" in key else "")
                 else:
@@ -359,6 +362,17 @@ def _render_inventory(inventory: dict, fmt) -> str:
         if "plugin_skills" in inv:
             plugin_skills = (f'<div class="inv-line"><span class="muted">Plugin skills</span>'
                              f'<span class="mono">{_esc(_inventory_text(inv["plugin_skills"], fmt))}</span></div>')
+        observed = ""
+        if startup := inv.get("observed_startup"):
+            if startup["initial_skill_samples"]:
+                skill_counts = (f"Median {fmt(startup['p50_initial_skill_count'])} skills, "
+                                f"~{fmt(startup['p50_initial_skill_tokens_estimate'])} tokens")
+                observed += (f'<div class="inv-line"><span>Initial skill listings ({startup["initial_skill_samples"]:,})</span>'
+                             f'<span class="mono">{_esc(skill_counts)}</span></div>')
+            if startup["prompt_snapshots"]:
+                prompt_size = f"Median {fmt(startup['p50_system_prompt_chars'])} system prompt characters"
+                observed += (f'<div class="inv-line"><span>Prompt snapshots ({startup["prompt_snapshots"]:,})</span>'
+                             f'<span class="mono">{_esc(prompt_size)}</span></div>')
         cards.append(
             f'<div class="card">'
             f'<div style="font-weight:650;margin-bottom:8px">{_provider_dot(provider)}{_esc(provider)}</div>'
@@ -366,7 +380,7 @@ def _render_inventory(inventory: dict, fmt) -> str:
             f'<div class="inv-line"><span class="muted">MCP configured</span><span class="mono">{_esc(_inventory_text(inv["mcp"], fmt))}</span></div>'
             f'<div class="inv-line"><span class="muted">MCP observed</span><span class="mono">{_esc(_inventory_text(inv["mcp"]["observed_in_window"], fmt))}</span></div>'
             f'<div class="inv-line"><span class="muted">User skills</span><span class="mono">{_esc(_inventory_text(inv["skills"], fmt))}</span></div>'
-            f'{plugin_skills}'
+            f'{plugin_skills}{observed}'
             f'<div class="inv-line"><span class="muted">Hooks</span><span class="mono">{_esc(_inventory_text(inv["hooks"], fmt))}</span></div>'
             f'</div>'
         )
@@ -442,15 +456,28 @@ def _render_errors(report: dict, fmt) -> str:
         f'{overall["work_external_errors"]:,} work/external · {overall["api_errors"]:,} standalone API · '
         f'{overall["hook_denials"]:,} hook denials'
     )
+    details = ""
+    if codex := report["by_provider"].get("codex"):
+        codex_details = (f"Codex tool failures {codex['tool_errors']:,} · Inner nonzero process exits "
+                         f"{attribution['inner_nonzero_process_exits']:,} · "
+                         f"Affected wrappers {attribution['wrappers_with_nonzero_process_exits']:,}")
+        details += f'<p class="muted">{_esc(codex_details)}</p>'
+    if (claude := report["by_provider"].get("claude-code")) and claude["hook_runs"]:
+        hook_details = (f"Claude Code hook denials {claude['hook_denials']:,} / {claude['hook_denial_observations']:,}"
+                        f" ({fmt(claude['hook_denial_rate'], 'hook_denial_rate')})"
+                        f" · {claude['stop_hook_runs']:,} Stop hook runs")
+        details += f'<p class="muted">{_esc(hook_details)}</p>'
+    exits = attribution["inner_nonzero_by_wrapper"]
+    receipt_bars = _render_error_bars("Inner nonzero exits by wrapper", exits, "var(--accent)") if exits else ""
     return (
         f'<section class="section"><div class="section-head"><h2>Error &amp; friction attribution</h2>'
-        f'<span>{_esc(summary)}</span></div>'
+        f'<span>{_esc(summary)}</span></div>{details}'
         f'<div class="grid-2">'
         f'{_render_error_bars("Tool errors by category", attribution["by_category"], "var(--warn)")}'
         f'{_render_error_bars("Friction by category", attribution["friction_by_category"], "var(--bad)")}'
         f'{_render_error_bars("Top block reasons", attribution["top_block_reasons"], "var(--bad)")}'
         f'{_render_error_bars("Tool errors by tool", attribution["by_tool"], "var(--accent)")}'
-        f"</div>{session_table}</section>"
+        f"{receipt_bars}</div>{session_table}</section>"
     )
 
 
@@ -463,17 +490,18 @@ def _render_consumption(report: dict, consumption: dict | None, fmt) -> str:
             continue
         status = crow.get("status", "normal")
         lines = [
-            f'<div class="inv-line"><span class="muted">Non-cache / day</span>'
+            f'<div class="inv-line"><span class="muted">Non-cache tokens / active day</span>'
             f'<span class="mono">{_esc(fmt(crow.get("non_cache_tokens_per_day"), "_per_day"))}</span></div>',
-            f'<div class="inv-line"><span class="muted">Total / day</span>'
+            f'<div class="inv-line"><span class="muted">Total tokens / active day</span>'
             f'<span class="mono">{_esc(fmt(crow.get("tokens_per_day"), "_per_day"))}</span></div>',
         ]
-        if crow.get("burn_vs_baseline") is not None:
-            vol = f" ({crow['volume_vs_baseline']:.2f}x activity)" if crow.get("volume_vs_baseline") is not None else ""
-            lines.append(
-                f'<div class="inv-line"><span class="muted">vs baseline</span>'
-                f'<span class="mono">{crow["burn_vs_baseline"]:.2f}x{_esc(vol)}</span></div>'
-            )
+        for key, label in (("non_cache_vs_baseline", "Non-cache token ratio"), ("total_vs_baseline", "Total token ratio"),
+                           ("volume_vs_baseline", "Activity ratio")):
+            if crow.get(key) is not None:
+                lines.append(
+                    f'<div class="inv-line"><span class="muted">{label} vs baseline</span>'
+                    f'<span class="mono">{crow[key]:.2f}x</span></div>'
+                )
         quota_html = ""
         if quota := crow.get("quota"):
             bars = []
@@ -495,20 +523,17 @@ def _render_consumption(report: dict, consumption: dict | None, fmt) -> str:
                     f'<div class="subline mono">{_esc(meta)}</div></div>'
                 )
             quota_html = "".join(bars)
-        rc_html = ""
-        if rc := crow.get("root_cause"):
-            drv = ", ".join(crow.get("drivers") or ()) or "volume spike"
-            rc_html = (
-                f'<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px;align-items:center">'
-                f'<span class="pill {_pill_class(rc)}">{_esc(rc)}</span>'
-                f'<span class="muted mono" style="font-size:11.5px">{_esc(drv)}</span></div>'
-            )
+        signal_html = ""
+        if signal := CONSUMPTION_SIGNALS.get(crow.get("root_cause")):
+            drivers = ", ".join(crow.get("drivers") or ()).replace("_", " ")
+            signal_html = (f'<p class="muted">{_esc(signal.capitalize())}'
+                           f'{_esc(" · " + drivers) if drivers else ""}</p>')
         cards.append(
             f'<div class="card">'
             f'<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">'
             f'<span style="font-weight:650">{_provider_dot(provider)}{_esc(provider)}</span>'
             f'<span class="pill {_pill_class(status)}">{_esc(status)}</span></div>'
-            f'{"".join(lines)}{quota_html}{rc_html}</div>'
+            f'{"".join(lines)}{quota_html}{signal_html}</div>'
         )
     if not cards:
         return ""

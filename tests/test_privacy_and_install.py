@@ -193,6 +193,7 @@ class PrivacyTests(unittest.TestCase):
         report = json.loads(output[7])
         self.assertEqual(set(report["error_attribution"]), {
             "by_category", "by_tool", "by_bucket", "friction_by_category", "top_error_sessions", "top_block_reasons",
+            "inner_nonzero_process_exits", "inner_nonzero_by_wrapper", "wrappers_with_nonzero_process_exits",
         })
         self.assertEqual(report["cold_start_inventory"]["scope"], "user + plugins")
         for counts in report["cold_start_inventory"]["by_provider"].values():
@@ -597,7 +598,7 @@ class PrivacyTests(unittest.TestCase):
         content = target.read_text(encoding="utf-8")
         report = json.loads(content)
         self.assertEqual(report["schema_version"], "0.3")
-        self.assertEqual(report["metric_definitions_version"], "3")
+        self.assertEqual(report["metric_definitions_version"], "4")
         self.assertEqual(len(report["sessions"]), 303)
         self.assertGreater(len(content.encode("utf-8")), 8000)
         self.assertEqual(self.run_cli("delta", str(target), str(target), "--json").returncode, 0)
@@ -834,6 +835,65 @@ class PrivacyTests(unittest.TestCase):
                 with patch("sys.stdout", tty):
                     self.assertEqual(cli_main([*sessions, *flags]), 0)
                 self.assertEqual("transcript-label-fixture" in tty.getvalue(), revealed)
+
+    def test_startup_metadata_and_process_receipts_are_private_in_all_reports(self):
+        def attachment(kind, uuid, **fields):
+            return {"type": "attachment", "timestamp": self.timestamp, "uuid": uuid,
+                    "attachment": {"type": kind, **fields}}
+
+        prompt = "private-system-prompt-canary"
+        skills = "private-description-canary" * 100
+        listing = attachment("skill_listing", "initial", isInitial=True, skillCount=291, content=skills,
+                             names=["private-loaded-skill-canary"])
+        write_log(self.claude / "projects/startup.jsonl", [
+            listing, listing,
+            attachment("skill_listing", "later", isInitial=False, skillCount=999, content=skills),
+            attachment("prompt_snapshot", "prompt", systemPrompt=[prompt, "abcd"], tools=[
+                {"name": "private-tool-schema-canary", "description": prompt},
+            ]),
+            {"type": "assistant", "timestamp": self.timestamp + 1,
+             "message": {"usage": {"input_tokens": 55_000}, "id": "startup", "model": "claude-opus-5"}},
+        ])
+        write_log(self.codex / "sessions/receipt.jsonl", [
+            {"type": "response_item", "timestamp": self.timestamp,
+             "payload": {"type": "function_call", "call_id": "run", "name": "exec"}},
+            {"type": "response_item", "timestamp": self.timestamp + 1, "payload": {
+                "type": "function_call_output", "call_id": "run", "output": [
+                    {"type": "input_text", "text": "Script completed\nWall time 0.01 seconds\nOutput:"},
+                    {"type": "input_text", "text": json.dumps(
+                        {"chunk_id": "private-chunk-canary", "exit_code": 1, "wall_time_seconds": 0.01,
+                         "original_token_count": 5, "output": "private-command-output-canary"})},
+                ],
+            }},
+        ])
+        snap, html, profile = [self.temp / name for name in ("startup.json", "startup.html", "startup-profile.json")]
+        args = ("doctor", "--providers", "claude-code,codex", "--errors")
+        exported = self.run_cli(*args, "--json", "--html", str(html), "--save", str(snap), "--calibrate",
+                                "--thresholds", str(profile))
+        plain = self.run_cli(*args, "--redact")
+        local = self.run_cli(*args, "--json", "--reveal")
+        for result in (exported, plain, local):
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+        compact = json.loads(exported.stdout)
+        self.assertLess(len(exported.stdout.encode("utf-8")), 8000)
+        exported.stdout.encode("cp1252")
+        observed = compact["inventory"]["by_provider"]["claude-code"]["observed_startup"]
+        self.assertEqual(observed["initial_skill_samples"], 1)
+        self.assertEqual(observed["p50_initial_skill_count"], 291)
+        self.assertEqual(observed["p50_initial_skill_tokens_estimate"], len(skills) // 4)
+        self.assertEqual(observed["p50_system_prompt_chars"], len(prompt) + 4)
+        self.assertEqual(observed["p50_prompt_tool_definitions"], 1)
+        self.assertEqual(compact["error_attribution"]["inner_nonzero_by_wrapper"], {"exec": 1})
+        self.assertEqual(compact["error_attribution"]["codex_tool_errors"], 0)
+        report = json.loads(snap.read_text(encoding="utf-8"))
+        self.assertEqual(report["cold_start_breakdown"]["claude-code"]["observed_startup"], observed)
+        html_text = html.read_text(encoding="utf-8")
+        for result in (plain.stdout, html_text):
+            self.assertIn("Initial skill listings", result)
+            self.assertIn("Inner nonzero process exits 1 · Affected wrappers 1", result)
+        for value in (exported.stdout, local.stdout, plain.stdout, html_text, json.dumps(report),
+                      profile.read_text(encoding="utf-8")):
+            self.assertNotIn("-canary", value)
 
     def test_revealed_inventory_names_are_capped_in_text_output(self):
         for idx in range(10):

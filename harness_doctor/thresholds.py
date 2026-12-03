@@ -1,4 +1,4 @@
-"""Personal thresholds, calibration baselines, and consumption root-cause analysis."""
+"""Personal thresholds, calibration baselines, and consumption signals."""
 
 from __future__ import annotations
 
@@ -8,10 +8,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .adapters import ALL_PROVIDER_NAMES
+from .metrics import active_utc_days, consumption_rates
 from .privacy import THRESHOLDS_SCHEMA, state_dir
 
 COLD_P50 = "main_cold_start_p50_context_tokens"
 LEGACY_COLD = "main_cold_start_avg_context_tokens"
+CONSUMPTION_SIGNALS = {
+    "harness_related": "harness signals",
+    "mixed": "activity and harness signals",
+    "workload_driven": "activity signal",
+}
 
 METRIC_SPECS = {
     COLD_P50: {"default": 45_000.0, "unit": "tokens", "kind": "tokens"},
@@ -253,23 +259,17 @@ def apply_overrides(profile: dict | None, overrides: list[tuple[str | None, str,
     return updated
 
 
-def _extract_baseline(summary: dict, cons_summary: dict, daily: dict) -> dict[str, float]:
+def _extract_baseline(summary: dict, cons_summary: dict, active: list[tuple[dict, float]]) -> dict[str, float]:
     merged = {**summary, **cons_summary}
-    active = [day for day in daily.values() if day.get("turns", 0) > 0]
     merged["subagent_turn_share"] = cons_summary.get("subagent_turn_share")
     if active:
-        for per_day, count in (
-            ("non_cache_tokens_per_day", "non_cache_tokens_sum"), ("tokens_per_day", "total_tokens_sum"),
-            ("turns_per_day", "turns"), ("calls_per_day", "completed_tool_calls"),
-            ("cache_read_tokens_per_day", "cache_read_sum"),
-        ):
-            merged[per_day] = sum(day.get(count, 0) for day in active) / len(active)
-        turns = sum(day["turns"] for day in active)
+        merged.update(consumption_rates([day for day, _ in active], sum(fraction for _, fraction in active)))
+        turns = sum(day["turns"] for day, _ in active)
         merged.update({
-            "active_day_max_non_cache": max(day.get("non_cache_tokens_sum", 0) for day in active),
-            "active_day_max_total": max(day.get("total_tokens_sum", 0) for day in active),
-            "subagent_turn_share": sum(day.get("subagent_turns", 0) for day in active) / turns,
-            "compaction_rate": sum(day.get("compactions", 0) for day in active) / turns,
+            "active_day_max_non_cache": max(day.get("non_cache_tokens_sum", 0) / fraction for day, fraction in active),
+            "active_day_max_total": max(day.get("total_tokens_sum", 0) / fraction for day, fraction in active),
+            "subagent_turn_share": sum(day.get("subagent_turns", 0) for day, _ in active) / turns,
+            "compaction_rate": sum(day.get("compactions", 0) for day, _ in active) / turns,
         })
     fields = (*BASELINE_FIELDS, "active_day_max_non_cache", "active_day_max_total",
               "subagent_turn_share", "compaction_rate")
@@ -289,8 +289,11 @@ def calibrate_profile(snapshot: dict, existing: dict | None = None) -> tuple[dic
     }
     consumption = snapshot.get("consumption", {})
     daily = snapshot.get("daily", {})
+    since, until = (datetime.fromisoformat(win[key].replace("Z", "+00:00")).timestamp()
+                    for key in ("since_utc", "until_utc"))
     profile["baseline"]["overall"] = _extract_baseline(
-        snapshot["overall"], consumption.get("overall", {}), daily.get("overall", {}),
+        snapshot["overall"], consumption.get("overall", {}),
+        active_utc_days(daily.get("overall", {}), since, until),
     )
     notes = []
     if win["duration_hours"] < 120:
@@ -300,7 +303,7 @@ def calibrate_profile(snapshot: dict, existing: dict | None = None) -> tuple[dic
         if not (row.get("turns") or row.get("completed_tool_calls")):
             continue
         profile["baseline"]["by_provider"][provider] = _extract_baseline(
-            row, cons, daily.get("by_provider", {}).get(provider, {}),
+            row, cons, active_utc_days(daily.get("by_provider", {}).get(provider, {}), since, until),
         )
         sufficient = row.get("turns", 0) >= 20 or row.get("completed_tool_calls", 0) >= 20
         if not sufficient:
@@ -339,7 +342,7 @@ def _ratio_or_none(current: object, base: object) -> float | None:
 
 
 def evaluate_consumption(snapshot: dict, profile: dict | None) -> dict:
-    """Assess consumption pace vs personal baseline/quota and attribute fast burn causes."""
+    """Assess quota and token pace and flag patterns worth checking."""
     consumption = snapshot.get("consumption") or {}
     by_provider_cons = consumption.get("by_provider") or {}
     overall_cons = consumption.get("overall") or {}
@@ -400,7 +403,8 @@ def evaluate_consumption(snapshot: dict, profile: dict | None) -> dict:
 
         drivers: list[str] = []
         root_cause: str | None = None
-        stable_unit_burn = volume_ratio is not None and burn_ratio is not None and burn_ratio <= volume_ratio * 1.05
+        workload_spike = volume_ratio is not None and volume_ratio >= 1.35
+        stable_unit_burn = workload_spike and burn_ratio is not None and burn_ratio <= volume_ratio * 1.05
         if status != "normal" and stable_unit_burn:
             root_cause = "workload_driven"
         elif status != "normal":
@@ -448,12 +452,11 @@ def evaluate_consumption(snapshot: dict, profile: dict | None) -> dict:
                     and sub_share >= base_share + .15 and row.get("subagent_cold_start_count", 0) >= 10):
                 drivers.append("subagent_fanout")
 
-            workload_spike = volume_ratio is not None and volume_ratio >= 1.35
             if drivers and workload_spike:
                 root_cause = "mixed"
             elif drivers:
                 root_cause = "harness_related"
-            else:
+            elif workload_spike:
                 root_cause = "workload_driven"
 
         evaluated[provider] = {
@@ -463,6 +466,7 @@ def evaluate_consumption(snapshot: dict, profile: dict | None) -> dict:
             "drivers": drivers,
             "burn_vs_baseline": burn_ratio,
             "non_cache_vs_baseline": nc_ratio,
+            "total_vs_baseline": tot_ratio,
             "volume_vs_baseline": volume_ratio,
             "pace_threshold": pace_thr,
             "alert_pace_ratio": quota_pace if pace_alert else None,

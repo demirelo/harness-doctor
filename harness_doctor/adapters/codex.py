@@ -6,10 +6,10 @@ import json
 import math
 import os
 import re
-from collections import defaultdict, deque
+from collections import defaultdict
 from dataclasses import dataclass
 
-from ..errors import tool_outcome
+from ..errors import code_mode_receipts, tool_outcome
 from ..models import PendingCall, QuotaSample, TurnMetric, UsageMetric
 from ..privacy import mcp_server_label, model_label, plan_label
 from .base import Adapter, config_root, extract_text_snippet, mapping, number
@@ -17,7 +17,7 @@ from .base import Adapter, config_root, extract_text_snippet, mapping, number
 
 MCP_REFERENCE = re.compile(r"\bmcp__([A-Za-z0-9_-]+?)__(?=[A-Za-z0-9_])", re.IGNORECASE | re.ASCII)
 MCP_UNATTRIBUTED = "mcp_unattributed"
-PAIR_SECONDS = 5
+LEGACY_PAIR_SECONDS = 5
 
 
 @dataclass(slots=True)
@@ -27,6 +27,10 @@ class UsageRecord:
     response: str
     turn_id: str
     signature: tuple[int, int, int, int]
+    order: int
+    total: int
+    increment: int
+    scope: int
     paired: bool = False
 
     def can_pair(self, primary: bool, response: str, turn_id: str) -> bool:
@@ -148,7 +152,13 @@ class CodexAdapter(Adapter):
         observations = []
         by_response = {}
         by_turn = defaultdict(list)
-        recent = deque()
+        checkpoints = {}
+        paired_through = {True: -1, False: -1}
+        counter_offset = None
+        last_total = {True: 0, False: 0}
+        previous = None
+        scope = 0
+        context_turn = ""
 
         for rec, ts in records:
             if ts is not None:
@@ -164,6 +174,12 @@ class CodexAdapter(Adapter):
                 settings = payload if kind == "turn_context" else mapping(payload.get("thread_settings"))
                 if settings.get("model"):
                     model = model_label(settings["model"], self.salt)
+            if kind in ("turn_context", "task_started") or subtype == "task_started":
+                active_turn = _identity("turn_id", payload, rec)
+                task_start = kind == "task_started" or subtype == "task_started"
+                if (active_turn and active_turn != context_turn) or (task_start and not active_turn):
+                    scope += 1
+                    context_turn = active_turn
             if kind in ("session_meta", "turn_context", "task_started") or subtype == "task_started":
                 if _subagent(payload):
                     session.kind = "subagent"
@@ -179,7 +195,8 @@ class CodexAdapter(Adapter):
             if kind == "response_item":
                 call_id = str(payload.get("call_id") or payload.get("id") or "")
                 if subtype in ("function_call", "custom_tool_call"):
-                    call = PendingCall(ts, self._call_name(payload))
+                    name = self._call_name(payload)
+                    call = PendingCall(ts, name, name if name in ("exec", "wait") else None)
                     if not call_id:
                         window.pending(session, call)
                         tool_count += 1
@@ -195,9 +212,11 @@ class CodexAdapter(Adapter):
                     if call_id:
                         completed.add(call_id)
                     output = payload.get("output")
-                    message = extract_text_snippet(output)
-                    category = tool_outcome(output, message, call.name)
-                    window.complete(session, call, ts, category, message)
+                    receipts = code_mode_receipts(output) if call.process_wrapper and window.contains(ts) else None
+                    inner_exits, diagnostic = receipts if receipts is not None else (0, output)
+                    message = extract_text_snippet(diagnostic)
+                    category = tool_outcome(diagnostic, message, call.name)
+                    window.complete(session, call, ts, category, message, inner_nonzero_exits=inner_exits)
 
             primary = kind == "token_usage_record"
             fallback = kind == "event_msg" and subtype == "token_count"
@@ -212,8 +231,9 @@ class CodexAdapter(Adapter):
                 continue
             response = _identity("response_id", payload, info, rec)
             turn_id = _identity("turn_id", payload, info, rec)
+            totals = payload.get("thread_token_usage") if primary else info.get("total_token_usage")
+            total = number(mapping(totals).get("total_tokens"))
             if fallback:
-                total = number(mapping(info.get("total_token_usage")).get("total_tokens"))
                 checkpoint = turn_id, total
                 if not response and total and checkpoint == last_checkpoint:
                     continue
@@ -225,6 +245,8 @@ class CodexAdapter(Adapter):
             output_tokens = number(usage.get("output_tokens"))
             if not (raw_input or cache_write or output_tokens):
                 continue
+            increment = total - last_total[primary] if total and last_total[primary] else 0
+            last_total[primary] = total
             signature = (raw_input, cached_input, cache_write, output_tokens)
             turn = TurnMetric(ts, model_label(payload.get("model"), self.salt) if payload.get("model") else model,
                               raw_input - cache_read, cache_read, cache_write, output_tokens,
@@ -236,14 +258,33 @@ class CodexAdapter(Adapter):
                 match = next((candidate for candidate in reversed(candidates) if candidate.signature == signature), None)
                 if match is None and len(candidates) == 1:
                     match = candidates[0]
-            if match is None and ts is not None:
-                while recent and recent[0][0] < ts - PAIR_SECONDS:
-                    recent.popleft()
-                match = next((candidate for timestamp, candidate in reversed(recent)
-                              if abs(ts - timestamp) <= PAIR_SECONDS and candidate.signature == signature
-                              and candidate.can_pair(primary, response, turn_id)), None)
+            if match is None:
+                # Compare the streams in transcript order. Primary and fallback
+                # cumulative counters can have different origins in a resumed log.
+                adjusted = total + (counter_offset or 0) * (1 if primary else -1)
+                confirmed = [checkpoints.get((not primary, value, signature))
+                             for value in (adjusted, total) if total and value > 0]
+                adjacent = (
+                    previous is not None and previous.signature == signature
+                    and (
+                        0 < increment == previous.increment
+                        or (counter_offset is None or not (total and previous.total))
+                        and ts is not None and previous.turn.timestamp is not None
+                        and abs(ts - previous.turn.timestamp) <= LEGACY_PAIR_SECONDS
+                    )
+                )
+                for candidate in [*confirmed, previous if adjacent else None]:
+                    if (candidate is not None and candidate.scope == scope
+                            and candidate.order > paired_through[not primary]
+                            and candidate.can_pair(primary, response, turn_id)):
+                        match = candidate
+                        break
             if match is not None:
                 if match.primary != primary:
+                    paired_through[match.primary] = max(paired_through[match.primary], match.order)
+                    paired_through[primary] = len(observations) - 1
+                    if total and match.total:
+                        counter_offset = match.total - total if primary else total - match.total
                     match.paired = True
                     if primary:
                         turn.tool_call_count = match.turn.tool_call_count
@@ -259,16 +300,17 @@ class CodexAdapter(Adapter):
                             match.turn.timestamp = turn.timestamp
                 match.response = match.response or response
             else:
-                match = UsageRecord(turn, primary, response, "", signature)
+                match = UsageRecord(turn, primary, response, "", signature, len(observations), total, increment, scope)
                 observations.append(match)
-                if ts is not None:
-                    recent.append((ts, match))
+                if total:
+                    checkpoints[primary, total, signature] = match
                 tool_count = 0
             if response:
                 by_response[response] = match
             if turn_id and not match.turn_id:
                 match.turn_id = turn_id
                 by_turn[turn_id].append(match)
+            previous = match
 
         for observation in observations:
             turn = observation.turn

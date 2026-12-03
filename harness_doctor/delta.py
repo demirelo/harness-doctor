@@ -53,6 +53,15 @@ DEFINITION_SENSITIVE = frozenset({
     "main_cold_start_avg_context_tokens", "main_cold_start_p50_context_tokens",
     "main_cold_start_avg_cache_write_tokens",
 })
+V4_DEFINITION_CHANGES = {
+    "codex": frozenset({
+        "avg_context_tokens", "p95_context_tokens", "cold_start_avg_context_tokens",
+        "cold_start_avg_cache_write_tokens", "main_cold_start_avg_context_tokens",
+        "main_cold_start_p50_context_tokens", "main_cold_start_avg_cache_write_tokens",
+        "cache_read_per_tool", "cache_write_per_tool", "cache_hit_ratio", "strained_thread_rate",
+    }),
+    "claude-code": frozenset({"hook_denial_rate", "hook_latency_p50_ms"}),
+}
 OPTIONAL_METRICS = frozenset({"strained_thread_rate", "main_cold_start_p50_context_tokens"})
 ADDED_METRICS = frozenset({"main_cold_start_avg_context_tokens",
                           "main_cold_start_avg_cache_write_tokens", "agent_or_env_rate", *OPTIONAL_METRICS})
@@ -264,9 +273,11 @@ def compute_delta(
 
     before_version = before.get("metric_definitions_version", METRIC_DEFINITIONS_VERSION)
     after_version = after.get("metric_definitions_version", METRIC_DEFINITIONS_VERSION)
+    versions = {before_version.lstrip("0"), after_version.lstrip("0")}
     legacy = any(snapshot.get("schema_version") == "0.2" for snapshot in (before, after))
 
-    def compare(m: Metric, b: dict, a: dict, b_days: dict, a_days: dict, scoped_reason: str | None) -> dict:
+    def compare(m: Metric, b: dict, a: dict, b_days: dict, a_days: dict,
+                scoped_reason: str | None, changed: set[str]) -> dict:
         if legacy and m.name in ADDED_METRICS:
             return _row(m, {}, {}, {}, {}, metric, "schema_version_mismatch")
         if any(m.name not in row or m.denominator not in row for row in (b, a)):
@@ -274,15 +285,23 @@ def compute_delta(
         reason = scoped_reason or duration_reason
         if m.kind == "disk":
             reason = "historical_disk_unavailable"
-        elif not reason and before_version != after_version and m.name in DEFINITION_SENSITIVE:
+        elif not reason and m.name in changed:
             reason = "metric_definitions_changed"
         elif not reason and partial_after and m.duration_sensitive:
             reason = "partial_after"
         return _row(m, b, a, b_days, a_days, metric, reason)
 
-    def rows(b: dict, a: dict, b_days: dict, a_days: dict, scoped_reason: str | None = None) -> list[dict]:
+    def rows(b: dict, a: dict, b_days: dict, a_days: dict, scope: list[str],
+             scoped_reason: str | None = None) -> list[dict]:
         b_days, a_days = _full_days(b_days, before_window), _full_days(a_days, after_window)
-        return [compare(m, b, a, b_days, a_days, scoped_reason) for m in METRICS]
+        changed = set()
+        if len(versions) > 1:
+            if versions != {"3", "4"}:
+                changed.update(DEFINITION_SENSITIVE)
+            if versions - {"", "1", "2", "3"}:
+                for provider in scope:
+                    changed.update(V4_DEFINITION_CHANGES.get(provider, ()))
+        return [compare(m, b, a, b_days, a_days, scoped_reason, changed) for m in METRICS]
 
     def provider_reason(provider: str) -> str | None:
         if provider not in before_set & after_set:
@@ -296,14 +315,14 @@ def compute_delta(
         provider = selected[0]
         overall = rows(before["by_provider"][provider], after["by_provider"][provider],
                        before["daily"]["by_provider"][provider], after["daily"]["by_provider"][provider],
-                       provider_reason(provider))
+                       [provider], provider_reason(provider))
     else:
         overall = rows(before["overall"], after["overall"], before["daily"]["overall"], after["daily"]["overall"],
-                       aggregate_reason or restriction)
+                       selected, aggregate_reason or restriction)
     by_provider = {
         provider: rows(before["by_provider"].get(provider, {}), after["by_provider"].get(provider, {}),
                        before["daily"]["by_provider"].get(provider, {}), after["daily"]["by_provider"].get(provider, {}),
-                       provider_reason(provider))
+                       [provider], provider_reason(provider))
         for provider in selected
     }
     return {

@@ -52,9 +52,11 @@ def _cold_summary(turns: list[TurnMetric], prefix: str) -> dict:
 
 def _cold_breakdown(sessions: dict[tuple[str, str], Session]) -> dict:
     models, projects = defaultdict(list), defaultdict(list)
+    startup = []
     for session in sessions.values():
         if session.kind != "main":
             continue
+        startup.extend(session.startup_attachments.values())
         for turn in session.turns:
             if turn.is_cold_start and turn.context_tokens:
                 models[turn.model].append(turn.context_tokens)
@@ -65,7 +67,22 @@ def _cold_breakdown(sessions: dict[tuple[str, str], Session]) -> dict:
         return [{label: name, "count": len(values), "p50_context_tokens": percentile(values, 50),
                  "avg_context_tokens": sum(values) / len(values)} for name, values in ordered[:3]]
 
-    return {"by_model": rank(models, "model"), "by_project": rank(projects, "project")}
+    result = {"by_model": rank(models, "model"), "by_project": rank(projects, "project")}
+    skill_counts = [item.initial_skills for item in startup if item.initial_skills is not None]
+    skill_tokens = [item.skill_tokens_estimate for item in startup if item.skill_tokens_estimate is not None]
+    prompts = [item for item in startup if item.prompt_parts is not None]
+    if skill_counts or skill_tokens or prompts:
+        result["observed_startup"] = {
+            "initial_skill_samples": sum(item.initial_skills is not None or item.skill_tokens_estimate is not None
+                                         for item in startup),
+            "p50_initial_skill_count": percentile(skill_counts, 50),
+            "p50_initial_skill_tokens_estimate": percentile(skill_tokens, 50),
+            "prompt_snapshots": len(prompts),
+            "p50_system_prompt_parts": percentile([item.prompt_parts for item in prompts], 50),
+            "p50_system_prompt_chars": percentile([item.prompt_chars for item in prompts], 50),
+            "p50_prompt_tool_definitions": percentile([item.tool_definitions for item in prompts], 50),
+        }
+    return result
 
 
 def _block_reasons(tools: list[ToolMetric]) -> dict[str, int]:
@@ -74,7 +91,11 @@ def _block_reasons(tools: list[ToolMetric]) -> dict[str, int]:
 
 
 def _inferred_hook_denials(tools: list[ToolMetric], hooks: list[HookMetric]) -> int:
-    return max(0, sum(tool.error_category == "hook_denial" for tool in tools) - sum(hook.denied for hook in hooks))
+    tool_hooks = [hook for hook in hooks if hook.denied and
+                  hook.hook_event in ("PreToolUse", "PostToolUse", "PostToolUseFailure", "unknown")]
+    matched = {hook.tool_use_id for hook in tool_hooks if hook.tool_use_id}
+    unmatched = sum(tool.error_category == "hook_denial" and tool.hook_call_id not in matched for tool in tools)
+    return max(0, unmatched - sum(not hook.tool_use_id for hook in tool_hooks))
 
 
 @dataclass(slots=True)
@@ -144,6 +165,8 @@ class Sample:
             "agent_or_env_errors": agent_or_env,
             "work_external_errors": tool_errors - friction - agent_or_env,
             "api_errors": self.api_errors,
+            "inner_nonzero_process_exits": sum(tool.inner_nonzero_exits for tool in self.tools),
+            "stop_hook_runs": sum(hook.hook_event in ("Stop", "SubagentStop") for hook in self.hooks),
             "tool_error_rate": ratio(tool_errors, completed),
             "friction_rate": ratio(friction, completed),
             "agent_or_env_rate": ratio(agent_or_env, completed),
@@ -353,10 +376,40 @@ def _summarize_quota(samples: list[QuotaSample]) -> dict | None:
     }
 
 
-def _consumption_summary(summary: dict, quota: dict | None, duration_hours: float, sessions_rows: list[dict]) -> dict:
-    days = duration_hours / 24.0 if duration_hours > 0 else 1.0
+SECONDS_PER_DAY = 86_400
+DAILY_RATES = {
+    "tokens_per_day": ("total_tokens_sum", 1),
+    "non_cache_tokens_per_day": ("non_cache_tokens_sum", 1),
+    "cache_read_tokens_per_day": ("cache_read_sum", 1),
+    "output_tokens_per_day": ("output_tokens_sum", 1),
+    "turns_per_day": ("turns", 2),
+    "calls_per_day": ("completed_tool_calls", 2),
+}
+
+
+def active_utc_days(daily: dict, since: float, until: float) -> list[tuple[dict, float]]:
+    active = []
+    for date, row in daily.items():
+        if row.get("turns", 0) <= 0:
+            continue
+        midnight = datetime.fromisoformat(date).replace(tzinfo=timezone.utc).timestamp()
+        fraction = (min(until, midnight + SECONDS_PER_DAY) - max(since, midnight)) / SECONDS_PER_DAY
+        if fraction > 0:
+            active.append((row, fraction))
+    return active
+
+
+def consumption_rates(rows: list[dict], days: float) -> dict:
+    return {rate: round(sum(row.get(count, 0) for row in rows) / days, precision)
+            for rate, (count, precision) in DAILY_RATES.items()}
+
+
+def _consumption_summary(summary: dict, quota: dict | None, active: list[tuple[dict, float]],
+                         elapsed_days: float, sessions_rows: list[dict]) -> dict:
+    active_days = sum(fraction for _, fraction in active)
+    days = active_days or elapsed_days or 1.0
+    rate_rows = [row for row, _ in active] or [summary]
     total = summary["total_tokens_sum"]
-    non_cache = summary["non_cache_tokens_sum"]
     turns = summary["turns"]
     ranked = sorted(
         (row for row in sessions_rows if row.get("total_tokens_sum")),
@@ -376,13 +429,9 @@ def _consumption_summary(summary: dict, quota: dict | None, duration_hours: floa
         for row in ranked
     ]
     return {
-        "tokens_per_day": round(total / days, 1),
-        "non_cache_tokens_per_day": round(non_cache / days, 1),
-        "cache_read_tokens_per_day": round(summary["cache_read_sum"] / days, 1),
-        "output_tokens_per_day": round(summary["output_tokens_sum"] / days, 1),
-        "turns_per_day": round(turns / days, 2),
-        "calls_per_day": round(summary["completed_tool_calls"] / days, 2),
-        "threads_per_day": round(summary["sessions"] / days, 2),
+        "active_day_equivalents": round(active_days, 6),
+        **consumption_rates(rate_rows, days),
+        "threads_per_day": round(summary["sessions"] / (elapsed_days or 1.0), 2),
         "subagent_turn_share": ratio(summary["subagent_turns"], turns),
         "quota": quota,
         "top_burn_threads": top_burn,
@@ -406,11 +455,14 @@ def build_snapshot(data: CollectedData, window_label: str, since_ts: float, unti
         by_provider[provider], daily_by_provider[provider] = _summaries(sessions, thread_context)
         breakdown[provider] = _cold_breakdown(sessions)
     rows = []
-    by_category, by_tool = Counter(), Counter()
+    by_category, by_tool, inner_by_wrapper = Counter(), Counter(), Counter()
     for key, session in sorted(data.sessions.items()):
         rows.append(_session_summary(key[0], session, until_ts, thread_context[key][0]))
         by_category.update(tool.error_category for tool in session.tools if tool.is_error)
         by_tool.update(tool.tool_name for tool in session.tools if tool.is_error)
+        for tool in session.tools:
+            if tool.inner_nonzero_exits and tool.process_wrapper:
+                inner_by_wrapper[tool.process_wrapper] += tool.inner_nonzero_exits
     top = sorted(rows, key=lambda row: row["tool_errors"] + row["hook_denials"] + row["api_errors"], reverse=True)
     top = [
         {key: row[key] for key in ("provider", "session_hash", "project_hash", "completed_tool_calls",
@@ -431,14 +483,15 @@ def build_snapshot(data: CollectedData, window_label: str, since_ts: float, unti
     for (provider, _), session in data.sessions.items():
         if provider in quota_samples and session.quota_samples:
             quota_samples[provider].extend(session.quota_samples)
+    elapsed_days = (until_ts - since_ts) / SECONDS_PER_DAY
     consumption = {
-        "overall": _consumption_summary(overall, None, duration_hours, rows),
+        "overall": _consumption_summary(overall, None, active_utc_days(daily, since_ts, until_ts), elapsed_days, rows),
         "by_provider": {
             provider: _consumption_summary(
                 by_provider[provider],
                 _summarize_quota(quota_samples[provider]),
-                duration_hours,
-                rows_by_provider[provider],
+                active_utc_days(daily_by_provider[provider], since_ts, until_ts),
+                elapsed_days, rows_by_provider[provider],
             )
             for provider in providers
         },
@@ -465,6 +518,9 @@ def build_snapshot(data: CollectedData, window_label: str, since_ts: float, unti
         "error_attribution": {
             "by_category": dict(by_category.most_common()),
             "by_tool": dict(by_tool.most_common()),
+            "inner_nonzero_process_exits": overall["inner_nonzero_process_exits"],
+            "inner_nonzero_by_wrapper": dict(inner_by_wrapper.most_common()),
+            "wrappers_with_nonzero_process_exits": sum(tool.inner_nonzero_exits > 0 for tool in data.tools),
             "by_bucket": {name: sum(by_category[category] for category in categories)
                           for name, categories in ERROR_BUCKETS.items()},
             "friction_by_category": {key: count for key, count in by_category.most_common() if key in FRICTION},
