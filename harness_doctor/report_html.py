@@ -142,12 +142,45 @@ tr.row-overall td { background: var(--elev); font-weight: 600; }
 .inv-line { display: flex; justify-content: space-between; gap: 10px; padding: 5px 0; border-bottom: 1px dashed var(--border); font-size: 12.5px; }
 .inv-line:last-child { border-bottom: none; }
 .chart-svg { width: 100%; height: auto; display: block; }
+.details-inline { border-top: 1px dashed var(--border); padding-top: 8px; }
+.details-inline summary, .section-details > summary { cursor: pointer; list-style: none; user-select: none; }
+.details-inline summary::-webkit-details-marker, .section-details > summary::-webkit-details-marker { display: none; }
+.details-inline summary { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted); }
+.details-inline summary:hover { color: var(--text); }
+.summary-toggle { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.summary-toggle::before, .section-details > summary h2::before {
+  content: "\\25B8"; display: inline-block; font-size: 11px; color: var(--muted);
+}
+details[open] > summary .summary-toggle::before, .section-details[open] > summary h2::before { content: "\\25BE"; }
+.details-inline .details-body { margin-top: 10px; display: flex; flex-direction: column; gap: 10px; }
+.section-details {
+  margin-top: 14px; background: var(--card); border: 1px solid var(--border);
+  border-radius: 10px; box-shadow: var(--shadow);
+}
+.section-details > summary {
+  padding: 12px 16px; display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 8px;
+}
+.section-details > summary:hover { background: var(--elev); border-radius: 10px; }
+.section-details[open] > summary { border-bottom: 1px solid var(--border); border-radius: 10px 10px 0 0; }
+.section-details > summary h2 { font-size: 14.5px; font-weight: 650; letter-spacing: 0.01em; display: inline-flex; align-items: center; gap: 8px; }
+.section-details > summary > span { font-size: 12px; color: var(--muted); }
+.section-details > .section-body { padding: 14px 16px; }
+.section-details .table-wrap { box-shadow: none; }
 footer { margin-top: 26px; padding-top: 12px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 """
 
 
 def _esc(value: object) -> str:
     return escape(str(value), quote=True)
+
+
+def _collapsible_section(title: str, subtitle: str, body_html: str) -> str:
+    sub = f"<span>{_esc(subtitle)}</span>" if subtitle else ""
+    return (
+        f'<details class="section-details">'
+        f'<summary><h2>{_esc(title)}</h2>{sub}</summary>'
+        f'<div class="section-body">{body_html}</div></details>'
+    )
 
 
 def _default_format(value, metric: str = "") -> str:
@@ -297,6 +330,21 @@ def _render_findings(findings: list[Finding], fmt) -> str:
         )
         earliest = finding.verify.earliest_date
         timing = f'<span>Earliest UTC date <span class="mono">{_esc(earliest)}</span></span>' if earliest else ""
+        n_chips = len(chips)
+        detail_label = "Measured details &amp; verification" if n_chips else "Verify &amp; notes"
+        detail_badge = f'<span class="mono">{n_chips} {"detail" if n_chips == 1 else "details"}</span>' if n_chips else ""
+        details_body = (
+            (f'<div class="kv-row">{"".join(chips)}</div>' if chips else "")
+            + f'<div class="muted" style="font-size:12.5px">{_esc(finding.evidence_note)}</div>'
+            + safety_html
+            + f'<div class="verify-box"><span><strong>Verify:</strong> <code>{_esc(finding.verify.command)}</code></span>'
+            f'{timing}</div>'
+        )
+        details_html = (
+            f'<details class="details-inline">'
+            f'<summary><span class="summary-toggle">{detail_label}</span>{detail_badge}</summary>'
+            f'<div class="details-body">{details_body}</div></details>'
+        )
         cards.append(
             f'<div class="card finding">'
             f'<div class="finding-top">'
@@ -306,13 +354,9 @@ def _render_findings(findings: list[Finding], fmt) -> str:
             f'<div class="finding-metric">{_esc(obs_str)} <span class="muted">vs {_esc(thr_str)}{_esc(unit)}</span>'
             f' <span class="pill">{finding.denominator:,} {obs_word}</span></div>'
             f'</div>'
-            + (f'<div class="kv-row">{"".join(chips)}</div>' if chips else "")
             + levers_html
-            + f'<div class="muted" style="font-size:12.5px">{_esc(finding.evidence_note)}</div>'
-            + safety_html
-            + f'<div class="verify-box"><span><strong>Verify:</strong> <code>{_esc(finding.verify.command)}</code></span>'
-            f'{timing}</div>'
-            f'</div>'
+            + details_html
+            + "</div>"
         )
     return (
         f'<section class="section"><div class="section-head"><h2>Top findings</h2>'
@@ -339,13 +383,13 @@ def _render_threads(threads: list[dict], fmt) -> str:
             f'<td class="mono">{_esc(row["metric_name"])}: <strong>{_esc(val)}</strong>{cat}</td>'
             f"</tr>"
         )
-    return (
-        '<section class="section"><div class="section-head"><h2>Top threads</h2>'
-        '<span>Highest context strain, disk footprint, or error density</span></div>'
+    return _collapsible_section(
+        "Top threads",
+        f"{len(threads)} highlighted {'thread' if len(threads) == 1 else 'threads'} · highest context strain, disk footprint, or error density",
         '<div class="table-wrap"><table>'
         "<thead><tr><th>Thread</th><th>Model</th>"
         '<th class="num">Turns</th><th class="num">Disk</th><th>Trigger</th></tr></thead>'
-        f'<tbody>{"".join(rows)}</tbody></table></div></section>'
+        f'<tbody>{"".join(rows)}</tbody></table></div>',
     )
 
 
@@ -384,10 +428,10 @@ def _render_inventory(inventory: dict, fmt) -> str:
             f'<div class="inv-line"><span class="muted">Hooks</span><span class="mono">{_esc(_inventory_text(inv["hooks"], fmt))}</span></div>'
             f'</div>'
         )
-    return (
-        f'<section class="section"><div class="section-head"><h2>Cold-start inventory</h2>'
-        f'<span>{_esc(inventory["scope"])} · Shared skills: {_esc(shared_text)}</span></div>'
-        f'<div class="grid-inv">{"".join(cards)}</div></section>'
+    return _collapsible_section(
+        "Cold-start inventory",
+        f'{inventory["scope"]} · Shared skills: {shared_text}',
+        f'<div class="grid-inv">{"".join(cards)}</div>',
     )
 
 
@@ -404,11 +448,12 @@ def _render_cold_starts(breakdown: dict, fmt) -> str:
                 )
     if not rows:
         return ""
-    return (
-        '<section class="section"><div class="section-head"><h2>Main-thread cold starts</h2></div>'
+    return _collapsible_section(
+        "Main-thread cold starts",
+        f"{len(rows)} model & project {'row' if len(rows) == 1 else 'rows'}",
         '<div class="table-wrap"><table><thead><tr><th>Provider</th><th>Group</th><th>Model or project</th>'
         '<th class="num">Count</th><th class="num">Median tokens</th><th class="num">Mean tokens</th></tr></thead>'
-        f'<tbody>{"".join(rows)}</tbody></table></div></section>'
+        f'<tbody>{"".join(rows)}</tbody></table></div>',
     )
 
 
@@ -469,15 +514,15 @@ def _render_errors(report: dict, fmt) -> str:
         details += f'<p class="muted" style="font-size:12px;margin:0 0 8px">{_esc(hook_details)}</p>'
     exits = attribution["inner_nonzero_by_wrapper"]
     receipt_bars = _render_error_bars("Inner nonzero exits by wrapper", exits, "var(--accent)") if exits else ""
-    return (
-        f'<section class="section"><div class="section-head"><h2>Error &amp; friction attribution</h2>'
-        f'<span>{_esc(summary)}</span></div>{details}'
-        f'<div class="grid-2">'
+    return _collapsible_section(
+        "Error & friction attribution",
+        summary,
+        f'{details}<div class="grid-2">'
         f'{_render_error_bars("Tool errors by category", attribution["by_category"], "var(--warn)")}'
         f'{_render_error_bars("Friction by category", attribution["friction_by_category"], "var(--bad)")}'
         f'{_render_error_bars("Top block reasons", attribution["top_block_reasons"], "var(--bad)")}'
         f'{_render_error_bars("Tool errors by tool", attribution["by_tool"], "var(--accent)")}'
-        f"{receipt_bars}</div>{session_table}</section>"
+        f'{receipt_bars}</div>{session_table}',
     )
 
 
@@ -672,9 +717,9 @@ def render_doctor_html(
         kpis,
         charts,
         table,
-        _render_cold_starts(report["cold_start_breakdown"], fmt),
         _render_consumption(report, consumption or report.get("consumption_analysis"), fmt),
         _render_findings(findings, fmt),
+        _render_cold_starts(report["cold_start_breakdown"], fmt),
         _render_threads(threads, fmt),
         _render_inventory(report["cold_start_inventory"], fmt),
     ]
@@ -745,12 +790,19 @@ def render_delta_html(report: dict, *, format_value=None) -> str:
                 f'<div class="subline">{_esc(row["role"])} · {_esc(marker)}</div></td>'
                 f"</tr>"
             )
-        tables.append(
-            f'<section class="section"><div class="section-head"><h2>{_esc(title)}</h2></div>'
+        table_html = (
             '<div class="table-wrap"><table><thead><tr><th>Metric</th><th class="num">Before</th>'
             '<th class="num">After</th><th>Verdict &amp; detail</th></tr></thead>'
-            f'<tbody>{"".join(tr_list)}</tbody></table></div></section>'
+            f'<tbody>{"".join(tr_list)}</tbody></table></div>'
         )
+        if title == "Overall":
+            tables.append(
+                f'<section class="section"><div class="section-head"><h2>{_esc(title)}</h2></div>'
+                f'{table_html}</section>'
+            )
+        else:
+            changed = sum(row["verdict"] in ("improved", "regressed", "moved") for row in rows)
+            tables.append(_collapsible_section(title, f"{changed} changed · {len(rows)} metrics", table_html))
 
     header = (
         f'<header class="header">'

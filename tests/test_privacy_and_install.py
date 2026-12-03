@@ -14,11 +14,14 @@ import tempfile
 import time
 import unittest
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from unittest.mock import patch
 
 from harness_doctor.cli import main as cli_main
+from harness_doctor.findings import Finding, Lever, Verify
 from harness_doctor.privacy import HTML_REPORT_MARKER, mcp_server_label, model_label, run_salt, state_dir, tool_label
+from harness_doctor.report_html import render_doctor_html
 
 
 REPO = Path(__file__).resolve().parents[1]
@@ -36,6 +39,94 @@ def write_json(path, value):
 def write_log(path, records):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+
+
+def _flat(parts):
+    return " ".join(part.strip() for part in parts if part and part.strip())
+
+
+class _DrawerParser(HTMLParser):
+    """Map each details element to its summary text, body text, and open state."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.drawers = []
+        self.outside = []
+        self._stack = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "details":
+            self.drawers.append({
+                "open": "open" in attrs,
+                "class": attrs.get("class", ""),
+                "summary": [],
+                "body": [],
+            })
+            self._stack.append(("details", len(self.drawers) - 1))
+        elif tag == "summary":
+            self._stack.append(("summary", self._owner()))
+        else:
+            self._stack.append((tag, None))
+
+    def handle_endtag(self, tag):
+        for pos in range(len(self._stack) - 1, -1, -1):
+            if self._stack[pos][0] == tag:
+                del self._stack[pos:]
+                return
+
+    def handle_data(self, data):
+        self._bucket().append(data)
+
+    def _owner(self):
+        for kind, index in reversed(self._stack):
+            if kind == "details":
+                return index
+        return None
+
+    def _bucket(self):
+        summary_index = None
+        details_index = None
+        for kind, index in reversed(self._stack):
+            if kind == "summary" and summary_index is None and index is not None:
+                summary_index = index
+            elif kind == "details" and details_index is None:
+                details_index = index
+                break
+        if summary_index is not None:
+            return self.drawers[summary_index]["summary"]
+        if details_index is not None:
+            return self.drawers[details_index]["body"]
+        return self.outside
+
+
+def parse_drawers(html_text):
+    parser = _DrawerParser()
+    parser.feed(html_text)
+    parser.close()
+    return parser
+
+
+def assert_closed_drawer(test, parsed, title, body_marker, drawer_class, unique=True):
+    matches = [drawer for drawer in parsed.drawers if title in _flat(drawer["summary"])]
+    summaries = [_flat(drawer["summary"]) for drawer in parsed.drawers]
+    test.assertEqual(len(matches), 1, summaries)
+    drawer = matches[0]
+    summary = _flat(drawer["summary"])
+    body = _flat(drawer["body"])
+    test.assertFalse(drawer["open"])
+    test.assertEqual(drawer["class"], drawer_class)
+    test.assertIn(title, summary)
+    test.assertIn(body_marker, body)
+    test.assertNotIn(body_marker, summary)
+    if unique:
+        outside = _flat(parsed.outside)
+        other_bodies = " ".join(
+            _flat(item["body"]) for item in parsed.drawers if item is not drawer
+        )
+        test.assertNotIn(body_marker, outside)
+        test.assertNotIn(body_marker, other_bodies)
+    return drawer
 
 
 class PrivacyTests(unittest.TestCase):
@@ -671,6 +762,15 @@ class PrivacyTests(unittest.TestCase):
         html_text = doctor_html.read_text(encoding="utf-8")
         self.assertTrue(html_text.startswith(f"<!DOCTYPE html>\n{HTML_REPORT_MARKER}"))
         self.assertIn("<svg", html_text)
+        doctor_drawers = parse_drawers(html_text)
+        self.assertTrue(all(not drawer["open"] for drawer in doctor_drawers.drawers))
+        assert_closed_drawer(
+            self, doctor_drawers, "Main-thread cold starts", "Median tokens", "section-details",
+        )
+        assert_closed_drawer(self, doctor_drawers, "Top threads", "Trigger", "section-details")
+        assert_closed_drawer(
+            self, doctor_drawers, "Cold-start inventory", "MCP configured", "section-details",
+        )
         self.assertNotIn("<script", html_text.lower())
         self.assertNotIn("http://", html_text.lower())
         self.assertNotIn("https://", html_text.lower())
@@ -681,8 +781,56 @@ class PrivacyTests(unittest.TestCase):
         json_res = self.run_cli("doctor", "--errors", "--html", str(doctor_html), "--json")
         self.assertEqual((json_res.returncode, json_res.stderr), (0, ""))
         self.assertLess(len(json_res.stdout.encode("utf-8")), 8000)
-        self.assertIn("Error &amp; friction attribution", doctor_html.read_text(encoding="utf-8"))
+        errors_html = doctor_html.read_text(encoding="utf-8")
+        error_drawers = parse_drawers(errors_html)
+        assert_closed_drawer(
+            self, error_drawers, "Error & friction attribution",
+            "Tool errors by category", "section-details",
+        )
+        assert_closed_drawer(self, error_drawers, "Top threads", "Trigger", "section-details")
         self.assertNotIn("Saved private HTML report.", json_res.stdout)
+
+        full = self.run_cli("doctor", "--errors", "--json", "--full")
+        self.assertEqual((full.returncode, full.stderr), (0, ""))
+        report = json.loads(full.stdout)
+        finding = Finding(
+            id="fixture-friction",
+            severity="high",
+            provider="claude-code",
+            title="Fixture friction headline",
+            observed=1.0,
+            threshold=0.05,
+            unit="rate",
+            denominator=1,
+            culprits=[{"category": "invalid_tool_args", "share_pct": 100}],
+            levers=[Lever(
+                "Review the blocked tool call",
+                True,
+                "$CLAUDE_CONFIG_DIR/settings.json",
+                ["Open the hook denial for this window."],
+            )],
+            deletion_safety_check="Keep the hook until the bad call is gone.",
+            verify=Verify("friction_rate", "harness-doctor doctor --window 24h", "2026-12-03"),
+            evidence_note="Fixture evidence stays inside the drawer.",
+        )
+        finding_html = render_doctor_html(
+            report, [finding], report["top_threads"], expanded=True,
+        )
+        finding_drawers = parse_drawers(finding_html)
+        finding_drawer = assert_closed_drawer(
+            self, finding_drawers, "Measured details",
+            "Fixture evidence stays inside the drawer.", "details-inline",
+        )
+        finding_summary = _flat(finding_drawer["summary"])
+        finding_outside = _flat(finding_drawers.outside)
+        self.assertIn("2 details", finding_summary)
+        self.assertNotIn("metric", finding_summary.lower())
+        self.assertIn("harness-doctor doctor --window 24h", _flat(finding_drawer["body"]))
+        for visible in ("Fixture friction headline", "Next step", "Review the blocked tool call"):
+            self.assertIn(visible, finding_outside)
+            self.assertNotIn(visible, _flat(finding_drawer["body"]))
+        for canary in canaries:
+            self.assertNotIn(canary, finding_html)
 
         delta_html = self.temp / "reports" / "delta-report.html"
         at = datetime.fromtimestamp(self.timestamp, timezone.utc).date().isoformat()
@@ -691,6 +839,19 @@ class PrivacyTests(unittest.TestCase):
         self.assertIn("Saved private HTML report.", delta_res.stdout)
         delta_text = delta_html.read_text(encoding="utf-8")
         self.assertTrue(delta_text.startswith(f"<!DOCTYPE html>\n{HTML_REPORT_MARKER}"))
+        delta_drawers = parse_drawers(delta_text)
+        self.assertTrue(delta_drawers.drawers)
+        self.assertTrue(all(not drawer["open"] for drawer in delta_drawers.drawers))
+        self.assertIn("Overall", _flat(delta_drawers.outside))
+        self.assertNotIn(
+            "Overall", " ".join(_flat(drawer["summary"]) for drawer in delta_drawers.drawers),
+        )
+        self.assertIn("friction_rate", _flat(delta_drawers.outside))
+        for provider in ("claude-code", "codex", "antigravity"):
+            provider_drawer = assert_closed_drawer(
+                self, delta_drawers, provider, "friction_rate", "section-details", unique=False,
+            )
+            self.assertNotIn("Overall", _flat(provider_drawer["summary"]))
         self.assertNotIn("<script", delta_text.lower())
         self.assertNotIn("http://", delta_text.lower())
         self.assertNotIn("https://", delta_text.lower())

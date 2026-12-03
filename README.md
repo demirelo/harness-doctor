@@ -75,7 +75,7 @@ All three commands accept `--providers claude-code,codex,antigravity` and `--jso
 
 `doctor` and `sessions` show local project names and transcript paths in interactive text mode when available. The doctor inventory also shows local MCP server and skill names. Piped text and JSON default to strict redaction. Use `--reveal` to show these labels explicitly or `--redact` to hide them in a terminal. `--save`, `--html`, and thresholds files always use strict redaction.
 
-`doctor --html PATH` and `delta --html PATH` render a self-contained light/dark HTML report with inline SVG provider charts, consumption pace cards, findings cards, top threads, and inventory (`--errors` includes attribution charts). HTML files contain zero `<script>` tags and zero network URLs, write at `0600` without creating persistent salt/state files, apply the same strict redaction, and refuse to overwrite unrelated files, symlinks, or directories.
+`doctor --html PATH` and `delta --html PATH` render a self-contained light/dark HTML report with inline SVG provider charts, consumption pace cards, findings cards, and drill-down drawers for cold starts, threads, inventory, and (`--errors`) attribution. Detailed finding metrics and secondary drawers start collapsed via pure HTML `<details>` elements. HTML files contain zero `<script>` tags and zero network URLs, write at `0600` without creating persistent salt/state files, apply the same strict redaction, and refuse to overwrite unrelated files, symlinks, or directories.
 
 ### Thresholds, calibration, and consumption pace
 
