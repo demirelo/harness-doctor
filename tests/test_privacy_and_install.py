@@ -912,6 +912,40 @@ class PrivacyTests(unittest.TestCase):
         for idx in range(6, 10):
             self.assertNotIn(f"revealed-skill-{idx:02d}", res.stdout)
 
+    def test_claude_plugins_respect_enabled_plugins_and_delta_prints_actual_days(self):
+        enabled_root = self.claude / "plugins/cache/enabled-p/1.0"
+        disabled_root = self.claude / "plugins/cache/disabled-p/1.0"
+        for root, label in ((enabled_root, "enabled-skill"), (disabled_root, "disabled-skill")):
+            skill = root / "skills" / label / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("---\ndescription: short\n---\n", encoding="utf-8")
+            write_json(root / ".mcp.json", {"mcpServers": {f"{label}-srv": {}}})
+        write_json(self.claude / "plugins/installed_plugins.json", {
+            "version": 2,
+            "plugins": {
+                "enabled-p@mkt": [{"installPath": str(enabled_root)}],
+                "disabled-p@mkt": [{"installPath": str(disabled_root)}],
+            },
+        })
+        write_json(self.claude / "settings.json", {"enabledPlugins": {"enabled-p@mkt": True, "disabled-p@mkt": False}})
+        write_log(self.claude / "projects/plug.jsonl", [{
+            "type": "assistant", "timestamp": self.timestamp,
+            "message": {"usage": {"input_tokens": 5_000}, "content": [{"type": "text", "text": "ok"}]},
+        }])
+        res = self.run_cli("doctor", "--providers", "claude-code", "--reveal", "--json")
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        inv = json.loads(res.stdout)["inventory"]["by_provider"]["claude-code"]
+        self.assertEqual(inv["plugin_skills"]["count"], 1)
+        self.assertEqual(inv["plugin_skills"]["names"], ["enabled-p:enabled-skill"])
+        self.assertEqual(inv["mcp"]["count"], 1)
+        self.assertNotIn("disabled-skill", res.stdout)
+
+        at = datetime.fromtimestamp(self.timestamp, timezone.utc).date().isoformat()
+        dres = self.run_cli("delta", "--at", at, "--days", "3", "--providers", "claude-code")
+        self.assertEqual(dres.returncode, 0)
+        self.assertIn("Exploratory shifts across 3-day windows", dres.stdout)
+        self.assertNotIn("7-day windows", dres.stdout)
+
     def test_thresholds_privacy_refuses_unrelated_targets_and_canary_leak(self):
         canaries = self.canary_inputs()
         tpath = self.temp / "configs" / "thresholds.json"

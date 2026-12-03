@@ -65,7 +65,7 @@ class StartupAttachment:
     skill_tokens_estimate: int | None = None
     prompt_parts: int | None = None
     prompt_chars: int = 0
-    tool_definitions: int = 0
+    tool_definitions: int | None = None
 
 
 @dataclass(slots=True)

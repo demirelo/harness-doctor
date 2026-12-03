@@ -155,6 +155,7 @@ class CodexAdapter(Adapter):
         checkpoints = {}
         paired_through = {True: -1, False: -1}
         counter_offset = None
+        scope_offsets = {}
         last_total = {True: 0, False: 0}
         previous = None
         scope = 0
@@ -285,6 +286,7 @@ class CodexAdapter(Adapter):
                     paired_through[primary] = len(observations) - 1
                     if total and match.total:
                         counter_offset = match.total - total if primary else total - match.total
+                        scope_offsets[scope] = counter_offset
                     match.paired = True
                     if primary:
                         turn.tool_call_count = match.turn.tool_call_count
@@ -312,7 +314,40 @@ class CodexAdapter(Adapter):
                 by_turn[turn_id].append(match)
             previous = match
 
-        for observation in observations:
+        dropped = set()
+        if counter_offset is not None or scope_offsets:
+            primaries_by_key = defaultdict(list)
+            for idx, obs in enumerate(observations):
+                if obs.primary and not obs.paired and obs.total:
+                    primaries_by_key[(obs.scope, obs.total, obs.signature)].append(idx)
+            for f_idx, obs in enumerate(observations):
+                if obs.primary or obs.paired or not obs.total:
+                    continue
+                offset = scope_offsets.get(obs.scope, counter_offset)
+                if offset is None or obs.total - offset <= 0:
+                    continue
+                bucket = primaries_by_key.get((obs.scope, obs.total - offset, obs.signature))
+                if not bucket:
+                    continue
+                candidates = [p_idx for p_idx in bucket
+                              if observations[p_idx].can_pair(False, obs.response, obs.turn_id)]
+                if not candidates:
+                    continue
+                p_idx = min(candidates, key=lambda candidate_idx: abs(candidate_idx - f_idx))
+                bucket.remove(p_idx)
+                match = observations[p_idx]
+                match.paired = True
+                obs.paired = True
+                match.turn.declared_window = match.turn.declared_window or obs.turn.declared_window
+                match.turn.tool_call_count = match.turn.tool_call_count or obs.turn.tool_call_count
+                if match.turn.timestamp is None:
+                    match.turn.timestamp = obs.turn.timestamp
+                match.response = match.response or obs.response
+                dropped.add(f_idx)
+
+        for idx, observation in enumerate(observations):
+            if idx in dropped:
+                continue
             turn = observation.turn
             session.see_turn(turn.timestamp)
             if window.contains(turn.timestamp):

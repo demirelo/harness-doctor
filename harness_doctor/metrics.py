@@ -80,7 +80,9 @@ def _cold_breakdown(sessions: dict[tuple[str, str], Session]) -> dict:
             "prompt_snapshots": len(prompts),
             "p50_system_prompt_parts": percentile([item.prompt_parts for item in prompts], 50),
             "p50_system_prompt_chars": percentile([item.prompt_chars for item in prompts], 50),
-            "p50_prompt_tool_definitions": percentile([item.tool_definitions for item in prompts], 50),
+            "p50_prompt_tool_definitions": percentile(
+                [item.tool_definitions for item in prompts if item.tool_definitions is not None], 50,
+            ),
         }
     return result
 

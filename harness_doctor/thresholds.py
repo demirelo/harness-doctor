@@ -7,6 +7,7 @@ import math
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import METRIC_DEFINITIONS_VERSION
 from .adapters import ALL_PROVIDER_NAMES
 from .metrics import active_utc_days, consumption_rates
 from .privacy import THRESHOLDS_SCHEMA, state_dir
@@ -152,6 +153,11 @@ def load_thresholds(path: Path | None = None, *, explicit: bool = False) -> dict
     return {
         "schema": THRESHOLDS_SCHEMA,
         "mode": "strict",
+        "metric_definitions_version": (
+            document.get("metric_definitions_version")
+            if isinstance(document.get("metric_definitions_version"), str)
+            else None
+        ),
         "updated_at": document.get("updated_at") if isinstance(document.get("updated_at"), str) else None,
         "calibrated_window": document.get("calibrated_window") if isinstance(document.get("calibrated_window"), dict) else None,
         "thresholds": {"global": global_rules, "by_provider": by_provider},
@@ -159,17 +165,31 @@ def load_thresholds(path: Path | None = None, *, explicit: bool = False) -> dict
     }
 
 
+def is_stale_profile(profile: dict | None) -> bool:
+    """Return True when a loaded profile came from an older metric definition version."""
+    return bool(profile is not None and profile.get("metric_definitions_version") != METRIC_DEFINITIONS_VERSION)
+
+
 def resolve_threshold(profile: dict | None, provider: str, metric: str) -> tuple[float | None, str, str]:
     """Resolve effective threshold `(value, source, intent)` for `(provider, metric)`."""
     if profile is not None:
+        stale = is_stale_profile(profile)
+        has_cal_window = bool(profile.get("calibrated_window"))
         thresholds = profile["thresholds"]
         entries = []
         for scope in (thresholds["by_provider"].get(provider, {}), thresholds["global"]):
             entry = scope.get(metric)
+            legacy = False
             if entry is None and metric == COLD_P50:
                 entry = scope.get(LEGACY_COLD)
-            if entry is not None:
-                entries.append(entry)
+                legacy = entry is not None
+            if entry is None:
+                continue
+            if stale:
+                explicit_user = entry.get("source") == "user" or (entry.get("source") is None and not has_cal_window)
+                if not explicit_user or (legacy and entry.get("source") != "user"):
+                    continue
+            entries.append(entry)
         entries.sort(key=lambda entry: entry.get("source") == "calibrated")
         if entries:
             entry = entries[0]
@@ -221,6 +241,7 @@ def _empty_profile() -> dict:
     return {
         "schema": THRESHOLDS_SCHEMA,
         "mode": "strict",
+        "metric_definitions_version": METRIC_DEFINITIONS_VERSION,
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "calibrated_window": None,
         "thresholds": {"global": {}, "by_provider": {}},
@@ -234,6 +255,7 @@ def _clone_profile(profile: dict | None) -> dict:
     return {
         "schema": THRESHOLDS_SCHEMA,
         "mode": "strict",
+        "metric_definitions_version": profile.get("metric_definitions_version"),
         "updated_at": datetime.now(timezone.utc).isoformat(),
         "calibrated_window": dict(profile["calibrated_window"]) if profile.get("calibrated_window") else None,
         "thresholds": {
@@ -280,6 +302,18 @@ def _extract_baseline(summary: dict, cons_summary: dict, active: list[tuple[dict
 def calibrate_profile(snapshot: dict, existing: dict | None = None) -> tuple[dict, list[str]]:
     """Record active-day baselines and cap automatic guardrails at built-in defaults."""
     profile = _clone_profile(existing)
+    if is_stale_profile(existing):
+        had_cal_window = bool((existing or {}).get("calibrated_window"))
+        for rule_map in (profile["thresholds"]["global"], *profile["thresholds"]["by_provider"].values()):
+            stale_keys = [
+                key for key, entry in rule_map.items()
+                if entry.get("source") == "calibrated"
+                or (entry.get("source") is None and had_cal_window)
+                or (key == LEGACY_COLD and entry.get("source") != "user")
+            ]
+            for key in stale_keys:
+                del rule_map[key]
+    profile["metric_definitions_version"] = METRIC_DEFINITIONS_VERSION
     win = snapshot["window"]
     profile["calibrated_window"] = {
         "label": win["label"],
@@ -346,7 +380,8 @@ def evaluate_consumption(snapshot: dict, profile: dict | None) -> dict:
     consumption = snapshot.get("consumption") or {}
     by_provider_cons = consumption.get("by_provider") or {}
     overall_cons = consumption.get("overall") or {}
-    baseline = (profile or {}).get("baseline", {})
+    stale = is_stale_profile(profile)
+    baseline = {} if stale else ((profile or {}).get("baseline") or {})
     base_by_prov = baseline.get("by_provider", {})
     calibrated = bool(base_by_prov or baseline.get("overall"))
 
@@ -483,6 +518,7 @@ def evaluate_consumption(snapshot: dict, profile: dict | None) -> dict:
     overall_vol = _ratio_or_none(overall_cons.get("turns_per_day"), overall_base.get("turns_per_day"))
     return {
         "calibrated": calibrated,
+        "stale_profile": stale,
         "overall": {
             **overall_cons,
             "burn_vs_baseline": overall_burn,

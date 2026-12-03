@@ -538,7 +538,9 @@ def _render_consumption(report: dict, consumption: dict | None, fmt) -> str:
     if not cards:
         return ""
     subtitle = (
-        "Compared against saved baseline" if consumption.get("calibrated")
+        "Stale thresholds profile · rerun --window 7d --calibrate (calibrated baseline/guardrails ignored)"
+        if consumption.get("stale_profile")
+        else "Compared against saved baseline" if consumption.get("calibrated")
         else "Uncalibrated · run --window 7d --calibrate to set baseline"
     )
     return (
@@ -705,7 +707,8 @@ def render_delta_html(report: dict, *, format_value=None) -> str:
 
     warnings = []
     if report.get("at_mode"):
-        warnings.append("Exploratory shifts across 7-day windows can reflect normal changes in workload with the same configuration.")
+        days = max(1, round(report["before_window"]["duration_hours"] / 24))
+        warnings.append(f"Exploratory shifts across {days}-day windows can reflect normal changes in workload with the same configuration.")
     if report.get("partial_after"):
         warnings.append("The after window is still open. Duration-sensitive metrics are marked accordingly.")
     if "partial_coverage" in (report.get("before_coverage_status"), report.get("after_coverage_status")):

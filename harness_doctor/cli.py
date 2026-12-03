@@ -278,8 +278,19 @@ def _doctor_text(
     active_cons = [(p, crow) for p, crow in cons_block["by_provider"].items()
                    if report["by_provider"][p].get("turns") or crow.get("quota")]
     if active_cons:
-        state_lbl = "calibrated baseline" if cons_block["calibrated"] else "uncalibrated · run --window 7d --calibrate"
+        state_lbl = (
+            "stale thresholds · rerun --window 7d --calibrate" if cons_block.get("stale_profile")
+            else "calibrated baseline" if cons_block["calibrated"]
+            else "uncalibrated · run --window 7d --calibrate"
+        )
         print(f"\n{_paint('Subscription & consumption', 'bold', 'cyan', color=color)} ({state_lbl})")
+        if cons_block.get("stale_profile"):
+            print(_paint(
+                "  Warning: saved thresholds use an older metric definition version; calibrated baselines/guardrails "
+                "were ignored until you rerun --window 7d --calibrate.",
+                "yellow",
+                color=color,
+            ))
         for provider, crow in active_cons:
             nc = _format(crow.get("non_cache_tokens_per_day"), "_per_day")
             tot = _format(crow.get("tokens_per_day"), "_per_day")
@@ -449,7 +460,8 @@ def _delta_text(report: dict) -> None:
     if primary:
         print(f"Primary intervention metric {primary}")
     if report["at_mode"]:
-        print("Exploratory shifts across 7-day windows can reflect normal changes in workload with the same configuration.")
+        days = max(1, round(report["before_window"]["duration_hours"] / 24))
+        print(f"Exploratory shifts across {days}-day windows can reflect normal changes in workload with the same configuration.")
     metric_width = max(len(metric.name) for metric in METRICS) + 2
     for title, rows in (("Overall", report["overall"]), *report["by_provider"].items()):
         print(f"\n{_paint(title, 'bold', 'cyan', color=color)}")

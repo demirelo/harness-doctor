@@ -141,17 +141,21 @@ def _skills(files, salt: str, excluded: set[Path]) -> tuple[dict, dict[Path, set
     }, found, names
 
 
-def _claude_plugins(root: Path) -> tuple[list[tuple[Path, str]], set[str] | None, bool]:
+def _claude_plugins(root: Path, settings: dict | None = None) -> tuple[list[tuple[Path, str]], set[str] | None, bool]:
     registry = _json(root / "installed_plugins.json")
     installs = mapping((registry or {}).get("plugins"))
+    enabled = settings.get("enabledPlugins") if isinstance(settings, dict) else None
+    active_only = isinstance(enabled, dict) and bool(installs)
     roots = {}
     for identity, entries in installs.items():
+        if active_only and enabled.get(identity) is not True:
+            continue
         for entry in objects(entries):
             path = entry.get("installPath")
             if isinstance(path, str) and "\0" not in path and Path(path).is_absolute():
                 roots[Path(path)] = identity.partition("@")[0]
     # The registry identifies installed copies when the cache has several versions.
-    if not roots:
+    if not roots and not active_only:
         roots[root] = ""
     skill_files = []
     servers = set()
@@ -234,7 +238,7 @@ def cold_start_inventory(
             user_config = _json(claude / ".claude.json" if claude != home / ".claude" else home / ".claude.json")
             projects = {session.project_path for (name, _), session in data.sessions.items()
                         if name == provider and session.project_path is not None}
-            plugin_files, plugin_servers, plugin_known = _claude_plugins(claude / "plugins")
+            plugin_files, plugin_servers, plugin_known = _claude_plugins(claude / "plugins", settings)
             servers = _claude_servers((settings, user_config), projects, plugin_servers)
             hooks = _hooks(settings) if settings is not None else None
             skill_roots, rules_path = [claude / "skills"], claude / "CLAUDE.md"

@@ -8,6 +8,7 @@
 - Weighted partial UTC dates in calibration and current consumption rates. Described token, quota, and activity signals as observations.
 - Reported numeric Claude Code initial skill listing and prompt snapshot metadata alongside the static inventory.
 - Marked budget trims in compact JSON with `omitted` and gave expanded error breakdowns and provider consumption priority.
+- Ignored stale calibrated thresholds from older metric definitions with an explicit recalibration warning, filtered Claude plugins by `enabledPlugins`, excluded `leadingTools`/missing fallback from prompt tool-definition medians, recovered truncated/multi-value Codex inner exit receipts, matched Claude Stop `blockingError.command` receipts cleanly, and expanded Claude Bash/approval block detection while excluding non-error oversized result notices.
 - Bumped metric definitions to version 4. Delta withholds affected Codex context and cache metrics and Claude Code hook metrics across versions 3 and 4.
 
 ## 0.1.0 · 2026-12-03

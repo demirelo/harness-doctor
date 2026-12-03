@@ -732,3 +732,72 @@ class TestWindowAccounting(unittest.TestCase):
         self.assertEqual(summary["subagent_cold_start_avg_context_tokens"], 110_000)
         main = next(session for session in data.sessions.values() if session.kind == "main")
         self.assertEqual(main.turns[0].timestamp, self.start + 1)
+
+    def test_codex_retroactively_pairs_delayed_first_pair_after_counter_offset(self):
+        usage = {"input_tokens": 2_000, "cached_input_tokens": 1_500, "output_tokens": 100}
+        self.write("resumed.jsonl", [
+            {"timestamp": self.start + 1, "type": "token_usage_record",
+             "payload": {"model": "gpt-6.2-sol", "usage": usage, "thread_token_usage": {"total_tokens": 100}}},
+            {"timestamp": self.start + 11, "type": "event_msg",
+             "payload": {"type": "token_count", "info": {"last_token_usage": usage, "total_token_usage": {"total_tokens": 1_100}}}},
+            {"timestamp": self.start + 20, "type": "token_usage_record",
+             "payload": {"model": "gpt-6.2-sol", "usage": usage, "thread_token_usage": {"total_tokens": 2_200}}},
+            {"timestamp": self.start + 21, "type": "event_msg",
+             "payload": {"type": "token_count", "info": {"last_token_usage": usage, "total_token_usage": {"total_tokens": 3_200}}}},
+        ])
+        data = CodexAdapter([self.root]).collect(self.start, self.end)
+        self.assertEqual(len(data.turns), 2)
+        self.assertEqual(sum(turn.cache_read_tokens for turn in data.turns), 3_000)
+
+    def test_claude_blocking_error_receipt_and_prompt_tools_and_truncated_receipts(self):
+        summary = {
+            "timestamp": self.start + 5, "type": "system", "subtype": "stop_hook_summary",
+            "sessionId": "session", "toolUseID": "stop-1", "hookCount": 3,
+            "hookInfos": [{"command": "stop-cmd-1", "durationMs": 20},
+                          {"command": "stop-cmd-2", "durationMs": 10},
+                          {"command": "stop-cmd-3", "durationMs": 15}],
+            "hookErrors": ["blocked"], "failedHookErrorIndexes": [], "preventedContinuation": True,
+        }
+        blocking = {
+            "timestamp": self.start + 4, "type": "attachment", "sessionId": "session",
+            "attachment": {"type": "hook_blocking_error", "hookEvent": "Stop", "toolUseID": "stop-1",
+                           "blockingError": {"command": "stop-cmd-2", "blockingError": "stop blocked"}, "durationMs": 10},
+        }
+        self.write("claude_edge.jsonl", [
+            blocking, summary,
+            {"timestamp": self.start + 6, "type": "attachment", "sessionId": "session", "uuid": "p1",
+             "attachment": {"type": "prompt_snapshot", "systemPrompt": ["sys"], "tools": [{"name": "A"}, {"name": "B"}, {"name": "C"}]}},
+            {"timestamp": self.start + 7, "type": "attachment", "sessionId": "session", "uuid": "p2",
+             "attachment": {"type": "prompt_snapshot", "systemPrompt": ["sys"], "leadingTools": ["Bash"]}},
+            {"timestamp": self.start + 8, "type": "attachment", "sessionId": "session", "uuid": "p3",
+             "attachment": {"type": "prompt_snapshot", "systemPrompt": ["sys"]}},
+            {"timestamp": self.start + 10, "type": "user", "sessionId": "session", "message": {"content": [
+                {"type": "tool_result", "is_error": True, "content": "The following parts require approval: rm"},
+                {"type": "tool_result", "is_error": True, "content": "Command flagged, so this needs approval"},
+                {"type": "tool_result", "is_error": True, "content": "A variable set in this command can't be checked"},
+                {"type": "tool_result", "is_error": True, "content": "Redirect target in pipeline unanalyzable"},
+                {"type": "tool_result", "content": "Error: result (206,835 characters across 3,631 lines) exceeds maximum allowed"},
+            ]}},
+        ])
+        cdata = ClaudeCodeAdapter([self.root]).collect(self.start, self.end)
+        crep = build_snapshot(cdata, "100s", self.start, self.end, ["claude-code"])
+        self.assertEqual((crep["overall"]["stop_hook_runs"], crep["overall"]["hook_runs"], crep["overall"]["hook_denials"]),
+                         (3, 3, 1))
+        self.assertEqual((crep["overall"]["friction_errors"], crep["overall"]["tool_errors"]), (4, 4))
+        self.assertEqual(crep["cold_start_breakdown"]["claude-code"]["observed_startup"]["p50_prompt_tool_definitions"], 3)
+
+        receipt = {"chunk_id": "chk", "exit_code": 1, "output": "grep miss", "wall_time_seconds": 0.01, "original_token_count": 3}
+        self.write("codex_trunc.jsonl", [
+            {"timestamp": self.start + 1, "type": "response_item",
+             "payload": {"type": "function_call", "call_id": "e1", "name": "exec"}},
+            {"timestamp": self.start + 2, "type": "response_item", "payload": {
+                "type": "function_call_output", "call_id": "e1", "output": [
+                    {"type": "input_text", "text": "Script completed\nWall time 0.01 seconds\nOutput:"},
+                    {"type": "input_text", "text": f"Warning: truncated output (original token count: 99)\nTotal output lines: 2\n\n[{json.dumps(receipt)}]"},
+                    {"type": "input_text", "text": f"[]\n{json.dumps({'status': 'fulfilled', 'value': {**receipt, 'exit_code': 2}})}"},
+                ],
+            }},
+        ])
+        xrep = build_snapshot(CodexAdapter([self.root]).collect(self.start, self.end), "100s", self.start, self.end, ["codex"])
+        self.assertEqual(xrep["error_attribution"]["inner_nonzero_process_exits"], 2)
+        self.assertEqual(xrep["overall"]["tool_errors"], 0)

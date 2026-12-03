@@ -33,10 +33,8 @@ def _startup_attachment(attachment: dict, timestamp: float) -> StartupAttachment
         raw = attachment.get("systemPrompt")
         parts = [item for item in raw if isinstance(item, str)] if isinstance(raw, list) else []
         tools = attachment.get("tools")
-        if not isinstance(tools, list):
-            tools = attachment.get("leadingTools")
         return StartupAttachment(timestamp, prompt_parts=len(parts), prompt_chars=sum(map(len, parts)),
-                                 tool_definitions=len(tools) if isinstance(tools, list) else 0)
+                                 tool_definitions=len(tools) if isinstance(tools, list) else None)
     return None
 
 
@@ -240,7 +238,8 @@ class ClaudeCodeAdapter(Adapter):
                             if decision:
                                 stop_decisions[group, run_id].append(hook)
                             else:
-                                command = _id(attachment.get("command"))
+                                command = (_id(attachment.get("command"))
+                                           or _id(mapping(attachment.get("blockingError")).get("command")))
                                 key = pseudonymize("cmd", command, self.salt, 24) if command else ""
                                 stop_attachments[group, run_id].append((key, hook))
                         elif window.contains(ts):

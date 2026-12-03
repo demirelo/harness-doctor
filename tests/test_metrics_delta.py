@@ -21,7 +21,7 @@ from harness_doctor.findings import compact_json, diagnose_snapshot, top_threads
 from harness_doctor.inventory import cold_start_inventory
 from harness_doctor.metrics import _context_default, build_snapshot
 from harness_doctor.models import CollectedData, Coverage, HookMetric, Session, ToolMetric, TurnMetric
-from harness_doctor.thresholds import COLD_P50, apply_overrides, calibrate_profile, evaluate_consumption, parse_override
+from harness_doctor.thresholds import COLD_P50, apply_overrides, calibrate_profile, evaluate_consumption, is_stale_profile, parse_override
 
 
 DAY = 86_400
@@ -792,3 +792,51 @@ class DeltaTests(unittest.TestCase):
         self.assertNotIn("consumption.by_provider", compact["omitted"])
         self.assertEqual(attr["top_block_reasons"]["bash_var_uncheckable"], 48)
         self.assertEqual(attr["top_block_reasons"]["approval_required"], 96)
+
+    def test_stale_thresholds_ignore_old_calibrated_rules_and_usage_pace_avoids_unrelated_reasons(self):
+        legacy_file = self.home / "legacy-thresholds.json"
+        legacy_file.write_text(json.dumps({
+            "schema": "harness-doctor.thresholds/1",
+            "mode": "strict",
+            "calibrated_window": {"label": "7d", "duration_hours": 168.0},
+            "thresholds": {
+                "global": {},
+                "by_provider": {"claude-code": {
+                    "main_cold_start_avg_context_tokens": {"value": 92_000, "intent": "guardrail"},
+                    "friction_rate": {"value": 0.015, "intent": "guardrail"},
+                    "avg_context_tokens": {"value": 150_000, "intent": "target", "source": "user"},
+                }},
+            },
+            "baseline": {"overall": {}, "by_provider": {"claude-code": {
+                "non_cache_tokens_per_day": 100_000, "turns_per_day": 100,
+            }}},
+        }), encoding="utf-8")
+        from harness_doctor.thresholds import load_thresholds, resolve_threshold
+        profile = load_thresholds(legacy_file, explicit=True)
+        self.assertTrue(is_stale_profile(profile))
+        self.assertEqual(resolve_threshold(profile, "claude-code", COLD_P50), (45_000.0, "default", "default"))
+        self.assertEqual(resolve_threshold(profile, "claude-code", "friction_rate"), (0.08, "default", "default"))
+        self.assertEqual(resolve_threshold(profile, "claude-code", "avg_context_tokens"), (150_000.0, "user", "target"))
+
+        base = snapshot(START, days=7, count=20, context=20_000, provider="claude-code")
+        cons = evaluate_consumption(base, profile)
+        self.assertTrue(cons["stale_profile"])
+        self.assertFalse(cons["calibrated"])
+        refreshed, _ = calibrate_profile(base, profile)
+        self.assertFalse(is_stale_profile(refreshed))
+        self.assertNotIn("main_cold_start_avg_context_tokens", refreshed["thresholds"]["by_provider"]["claude-code"])
+
+        cur = snapshot(START + 8 * DAY, days=1, count=60, context=20_000, provider="claude-code")
+        cur["by_provider"]["claude-code"][COLD_P50] = 20_000
+        sess = Session("sess_pace", "proj_pace", first_seen_ts=START + 8 * DAY)
+        for n in range(60):
+            sess.turns.append(TurnMetric(START + 8 * DAY + n, "claude-sonnet-5-5", 20_000, 0, 0, 200))
+        sess.tools.append(ToolMetric(START + 8 * DAY + 1, "Bash", 5.0, "bash_parser_block", block_reason="shell_syntax_block"))
+        cur = build_snapshot(CollectedData({("claude-code", "sess_pace"): sess}, {"claude-code": Coverage([], status="observed")}),
+                             "24h", START + 8 * DAY, START + 9 * DAY, ["claude-code"])
+        cur_cons = evaluate_consumption(cur, refreshed)
+        findings = {f.id: f for f in diagnose_snapshot(cur, thresholds=refreshed, consumption=cur_cons)}
+        pace = findings["usage-pace"]
+        self.assertFalse(any("block_reason" in item for item in pace.culprits))
+        self.assertEqual(pace.verify.metric, "daily_tokens")
+        self.assertEqual(pace.verify.command, "harness-doctor doctor --window 7d --providers claude-code")

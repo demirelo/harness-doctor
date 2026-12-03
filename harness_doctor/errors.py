@@ -24,8 +24,9 @@ BLOCK_PATTERNS = {
         ),
     },
     "bash_parser_block": {
-        "bash_var_uncheckable": r"A variable in this command can['’]t be checked",
+        "bash_var_uncheckable": r"A variable (?:set )?in this command can['’]t be checked",
         "bash_cd_before_vcs": r"changes directory before (?:running )?a version-control command",
+        "bash_redirect_unanalyzable": r"\bredirect target\b[^\n]{0,120}\bunanalyzable\b",
         "blocked_guard": r"\bcommand substitution.*blocked\b|\bBlocked:\s*(?:sleep|hard delete)\b",
         "shell_syntax_block": (
             r"\b(?:syntax error|unexpected eof|unexpected token|unterminated quot\w+|bad substitution|shell parser)\b"
@@ -34,7 +35,7 @@ BLOCK_PATTERNS = {
     },
     "permission_denied": {
         "auto_mode_denial": r"denied by (?:the )?(?:Claude Code )?auto.?mode|auto.?mode cannot determine",
-        "approval_required": r"\brequires approval\b",
+        "approval_required": r"\b(?:requires?|needs?) approval\b",
         "permission_denied": (
             r"Permission for this action was denied"
             r"|\b(?:permission denied|eacces|eperm|operation not permitted|user rejected|rejected by user|"
@@ -68,6 +69,7 @@ FAILURE_HEAD = re.compile(
     r"^(?:error\s*:|script failed\b|failed to\b|command failed\b|InputValidationError\s*:)",
     re.IGNORECASE,
 )
+OVERSIZED_RESULT = re.compile(r"^Error:\s*result\b[^\n]*\bexceeds\b", re.IGNORECASE)
 XML_WRAPPERS = re.compile(r"^\s*(?:</?[\w.-]+(?:\s+[^<>]*)?>\s*)+")
 WRAPPED_FAILURE = re.compile(r"^\s*<tool_use_error(?:[>\s])", re.IGNORECASE)
 POLL_TIMEOUT = re.compile(r"\b(?:timed?[_ -]?out|timeout|deadline exceeded)\b", re.IGNORECASE)
@@ -75,17 +77,48 @@ CODE_MODE_HEADER = re.compile(
     r"Script (?:completed|failed|running with cell ID [^\r\n]+)\r?\n"
     r"Wall time [0-9.]+ seconds\r?\nOutput:\s*"
 )
+TRUNCATED_PREFIX = re.compile(
+    r"^\s*Warning:\s*truncated\s+output[^\r\n]*(?:\r?\nTotal output lines:\s*\d+)?\s*",
+    re.IGNORECASE,
+)
 
 
 def _process_exit_counts(value: object) -> tuple[int, int]:
-    if not isinstance(value, str) or not value.lstrip().startswith(("{", "[")):
+    if not isinstance(value, str):
+        return 0, 0
+    raw = TRUNCATED_PREFIX.sub("", value, count=1).lstrip()
+    if not raw.startswith(("{", "[")):
         return 0, 0
     try:
-        value = json.loads(value)
+        pending = [json.loads(raw)]
     except (ValueError, RecursionError):
-        return 0, 0
+        pending = []
+        decoder = json.JSONDecoder()
+        idx = 0
+        length = len(raw)
+        while idx < length:
+            while idx < length and raw[idx] in " \t\r\n,":
+                idx += 1
+            if idx >= length:
+                break
+            if raw[idx] in "[]":
+                if raw[idx] == "[":
+                    try:
+                        item, idx = decoder.raw_decode(raw, idx)
+                        pending.append(item)
+                        continue
+                    except (ValueError, RecursionError):
+                        pass
+                idx += 1
+                continue
+            if raw[idx] != "{":
+                break
+            try:
+                item, idx = decoder.raw_decode(raw, idx)
+            except (ValueError, RecursionError):
+                break
+            pending.append(item)
     count, nonzero = 0, 0
-    pending = [value]
     while pending:
         receipt = pending.pop()
         if (isinstance(receipt, dict) and type(receipt.get("exit_code")) is int
@@ -193,6 +226,8 @@ def tool_outcome(output: object, text: str, tool: str, *, failed: bool = False) 
             return category
         success = output.get("is_error") is False or status in ("OK", "SUCCESS", "SUCCEEDED")
         if (type(code) is int and code == 0) or success or tool in WAIT_TOOLS:
+            return None
+        if output.get("type") == "tool_result" and OVERSIZED_RESULT.match(_diagnostic(text)):
             return None
 
     # Codex includes the actual exit status in the wrapper, before Output:.

@@ -294,7 +294,7 @@ def _pace_finding(
     else:
         lever = Lever("Review workload and model choice", True, paths["rules"],
                       ["Use a lighter model or spread work over more time if you need to reduce quota use."])
-        verify_metric = "avg_context_tokens"
+        verify_metric = "daily_tokens"
 
     if cons.get("alert_pace_ratio") is not None or unit in ("limit hits", "%"):
         title = "High observed quota use"
@@ -327,9 +327,10 @@ def _pace_finding(
     verify = _verify(provider, verify_metric, tomorrow, earliest)
     if verify_metric == COLD_P50:
         note += " Compare one fresh first turn before and after the change."
+    extra = [{"block_reason": reason, "count": count} for reason, count in reasons.items()] if "retry_churn" in drivers else []
     finding = Finding(
         "usage-pace", severity, provider, title, observed, threshold, unit, denom,
-        [culprit, *({"block_reason": reason, "count": count} for reason, count in reasons.items())],
+        [culprit, *extra],
         [lever], SAFETY if lever.disables_config else None, verify, note,
         thr_src, thr_intent,
     )
@@ -337,8 +338,9 @@ def _pace_finding(
 
 
 def _verify(provider: str, metric: str, tomorrow: str, earliest: str) -> Verify:
-    if metric == COLD_P50:
-        return Verify(metric, f"harness-doctor doctor --window 1h --providers {provider}", None)
+    if metric in (COLD_P50, "daily_tokens"):
+        window = "1h" if metric == COLD_P50 else "7d"
+        return Verify(metric, f"harness-doctor doctor --window {window} --providers {provider}", None)
     command = f"harness-doctor delta --at {tomorrow} --days 7 --providers {provider} --metric {metric}"
     return Verify(metric, command, earliest)
 
@@ -453,6 +455,7 @@ def compact_json(
         consumption = evaluate_consumption(snapshot, None)
     compact_cons = {
         "calibrated": consumption["calibrated"],
+        **({"stale_profile": True} if consumption.get("stale_profile") else {}),
         "by_provider": {
             p: {
                 "non_cache_per_day": round(row["non_cache_tokens_per_day"]) if row.get("non_cache_tokens_per_day") is not None else None,
@@ -513,7 +516,7 @@ def compact_json(
             "inner_nonzero_process_exits": errors["inner_nonzero_process_exits"],
             "inner_nonzero_by_wrapper": errors["inner_nonzero_by_wrapper"],
             "wrappers_with_nonzero_process_exits": errors["wrappers_with_nonzero_process_exits"],
-            **({key: snapshot["by_provider"]["claude-code"][key]
+            **({key: (round(val, 6) if isinstance(val := snapshot["by_provider"]["claude-code"][key], float) else val)
                 for key in ("hook_runs", "hook_denials", "hook_denial_observations", "hook_denial_rate",
                             "hook_denial_basis", "stop_hook_runs")}
                if "claude-code" in snapshot["by_provider"] else {}),

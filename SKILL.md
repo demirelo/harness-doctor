@@ -15,9 +15,9 @@ with the same arguments.
 - Check `health`, `coverage`, and `consumption`. Report gaps before interpreting counts.
   When `health` is `no_data`, explain the recovery step.
 - Check `omitted` before interpreting missing evidence. Read `--full` when a trimmed section matters.
-- Use `--errors` for normalized block reasons and hook denials. Review Codex inner process exits separately from wrapper failures and friction. A normal `wait` or `wait_agent` polling timeout is a completed call. Claude Code hook counts include deduplicated Stop executions.
-- Read configured and observed MCP counts separately. For Claude Code cold starts, compare observed initial skill counts and estimated tokens with the static inventory. Prompt snapshots provide sizes and counts.
-- Use `harness-doctor doctor --window 7d --calibrate` to measure an active-day baseline. Partial UTC dates count by elapsed fraction. Automatic guardrails stay at or below built-in defaults. Use `--set [provider.]metric=value:guardrail` to accept a higher value explicitly.
+- Use `--errors` for normalized block reasons and hook denials. Review Codex inner process exits separately from wrapper failures and friction. A normal `wait` or `wait_agent` polling timeout is a completed call. Claude Code hook counts include deduplicated Stop executions (PreToolUse successes are unlogged, so read raw `hook_denials` directly as the PreToolUse block signal).
+- Read configured and observed MCP counts separately. Plugin inventory reflects enabled Claude plugins (`enabledPlugins`). For Claude Code cold starts, compare observed initial skill counts and estimated tokens with the static inventory. Prompt snapshots provide sizes and explicit `tools` definition counts.
+- Use `harness-doctor doctor --window 7d --calibrate` to measure an active-day baseline. Partial UTC dates count by elapsed fraction. Profiles from older metric definitions trigger `stale_profile: true` and ignore old calibrated baselines/guardrails until recalibrated. Automatic guardrails stay at or below built-in defaults. Use `--set [provider.]metric=value:guardrail` to accept a higher value explicitly.
 - When `usage-pace` fires, compare token volume, quota use, and activity. Interpret `root_cause` and `drivers` as observational signals. Use a controlled comparison to test one suspected cause.
 - Read `findings[]`. Explain the first finding using its observed value,
   threshold, denominator, and evidence note.
