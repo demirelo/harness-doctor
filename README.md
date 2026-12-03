@@ -12,7 +12,7 @@
 </div>
 
 <p align="center">
-  <img src="assets/banner-doctor.svg" width="100%" alt="Harness Doctor terminal triage preview">
+  <img src="assets/banner-doctor.svg" width="100%" alt="Harness Doctor report preview with collapsed detail drawers">
 </p>
 
 ## Why Harness Doctor?
