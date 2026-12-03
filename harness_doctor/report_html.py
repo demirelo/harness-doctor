@@ -113,9 +113,9 @@ h1, h2, h3, p { margin: 0; }
 .banner strong { display: block; margin-bottom: 3px; }
 .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--card); box-shadow: var(--shadow); }
 .table-wrap .pill { font-size: 11px; padding: 1px 7px; }
-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-th, td { padding: 8px 9px; border-bottom: 1px solid var(--border); text-align: left; }
-th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); background: var(--elev); font-weight: 600; white-space: nowrap; }
+table { width: 100%; border-collapse: collapse; font-size: 12px; }
+th, td { padding: 7px 6px; border-bottom: 1px solid var(--border); text-align: left; }
+th { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.03em; color: var(--muted); background: var(--elev); font-weight: 600; white-space: nowrap; }
 .nowrap { white-space: nowrap; }
 .subline { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
 tr:last-child td { border-bottom: none; }
@@ -134,7 +134,7 @@ tr.row-overall td { background: var(--elev); font-weight: 600; }
 }
 .verify-box { font-size: 12.5px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; }
 .bar-row { display: flex; align-items: center; gap: 10px; margin: 7px 0; font-size: 12.5px; }
-.bar-label { width: 166px; flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-label { width: 156px; flex-shrink: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bar-track { flex: 1; height: 8px; background: var(--track); border-radius: 999px; overflow: hidden; }
 .bar-fill { height: 100%; border-radius: 999px; background: var(--accent); }
 .bar-val { width: 58px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
@@ -384,9 +384,9 @@ def _render_cold_starts(breakdown: dict, fmt) -> str:
             for row in groups[f"by_{kind}"]:
                 rows.append(
                     f'<tr><td>{_provider_dot(provider)}{_esc(provider)}</td><td>{kind}</td>'
-                    f'<td class="mono">{_esc(row[kind])}</td><td class="num">{row["count"]:,}</td>'
-                    f'<td class="num">{_esc(fmt(row["p50_context_tokens"], "p50_context_tokens"))}</td>'
-                    f'<td class="num">{_esc(fmt(row["avg_context_tokens"], "avg_context_tokens"))}</td></tr>'
+                    f'<td class="mono">{_esc(row[kind])}</td><td class="num mono">{row["count"]:,}</td>'
+                    f'<td class="num mono">{_esc(fmt(row["p50_context_tokens"], "p50_context_tokens"))}</td>'
+                    f'<td class="num mono">{_esc(fmt(row["avg_context_tokens"], "avg_context_tokens"))}</td></tr>'
                 )
     if not rows:
         return ""
@@ -445,7 +445,7 @@ def _render_errors(report: dict, fmt) -> str:
     return (
         f'<section class="section"><div class="section-head"><h2>Error &amp; friction attribution</h2>'
         f'<span>{_esc(summary)}</span></div>'
-        f'<div class="grid-inv">'
+        f'<div class="grid-2">'
         f'{_render_error_bars("Tool errors by category", attribution["by_category"], "var(--warn)")}'
         f'{_render_error_bars("Friction by category", attribution["friction_by_category"], "var(--bad)")}'
         f'{_render_error_bars("Top block reasons", attribution["top_block_reasons"], "var(--bad)")}'

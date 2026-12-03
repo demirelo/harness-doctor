@@ -210,7 +210,7 @@ def _format(value, metric: str = "") -> str:
     return f"{value:,}"
 
 
-def _inventory_count(item: dict) -> str:
+def _inventory_count(item: dict, *, max_names: int = 6) -> str:
     count = _format(item["count"]) if item["status"] == "known" else "unknown"
     detail = []
     if "description_tokens_estimate" in item:
@@ -221,7 +221,10 @@ def _inventory_count(item: dict) -> str:
         detail.append("usage unknown" if usage["status"] == "unknown" else
                       f"{_format(usage['count'])} with no calls observed")
     if names := item.get("names"):
-        detail.append(", ".join(names))
+        shown = names[:max_names]
+        extra = len(names) - len(shown)
+        names_txt = ", ".join(shown) + (f", +{extra} more" if extra > 0 else "")
+        detail.append(names_txt)
     return f"{count} ({', '.join(detail)})" if detail else count
 
 

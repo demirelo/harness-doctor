@@ -17,7 +17,8 @@ from harness_doctor.cli import main
 from harness_doctor.adapters.base import Window
 from harness_doctor.adapters.codex import CodexAdapter
 from harness_doctor.delta import compute_delta, load_snapshot
-from harness_doctor.findings import diagnose_snapshot
+from harness_doctor.findings import compact_json, diagnose_snapshot, top_threads
+from harness_doctor.inventory import cold_start_inventory
 from harness_doctor.metrics import _context_default, build_snapshot
 from harness_doctor.models import CollectedData, Coverage, HookMetric, Session, ToolMetric, TurnMetric
 from harness_doctor.thresholds import COLD_P50, apply_overrides, calibrate_profile, evaluate_consumption, parse_override
@@ -687,3 +688,46 @@ class DeltaTests(unittest.TestCase):
         quota["slots"]["secondary"]["used_percent"] = 3.0
         quota["limit_hits"] = 1
         self.assertEqual(check()["status"], "budget_exceeded")
+
+    def test_heavy_expanded_compact_json_preserves_consumption_and_attribution(self):
+        providers = ["claude-code", "codex", "antigravity"]
+        sessions = {}
+        coverage = {}
+        for p_idx, provider in enumerate(providers):
+            coverage[provider] = Coverage(
+                [f"/logs/{provider}.jsonl"], files_scanned=25 + p_idx, files_skipped_stale=100 + p_idx, status="observed",
+            )
+            for s_idx in range(4):
+                sid = f"sess_{p_idx}_{s_idx}"
+                sess = Session(sid, f"proj_{p_idx}_{s_idx}", transcript_bytes=25_000_000, first_seen_ts=START)
+                for n in range(12):
+                    ts = START + n * 60
+                    sess.turns.append(TurnMetric(ts, "claude-opus-5-5" if p_idx == 0 else "gpt-6-luna",
+                                                 190_000, 150_000, 10_000, 500, is_cold_start=(n == 0)))
+                    tool_name = "Bash" if n < 4 else f"mcp_srv_a{n:05d}"
+                    cat = "bash_parser_block" if n % 3 == 0 else "permission_denied"
+                    reason = "bash_var_uncheckable" if n % 3 == 0 else "approval_required"
+                    sess.tools.append(ToolMetric(ts, tool_name, 12.0, cat, block_reason=reason))
+                sessions[(provider, sid)] = sess
+        data = CollectedData(sessions, coverage)
+        snap = build_snapshot(data, "24h", START, START + DAY, providers)
+        snap["recovery"] = None
+        snap["cold_start_inventory"] = cold_start_inventory(providers, 100, data, "heavy-compact-salt")
+        for provider in providers:
+            inv_prov = snap["cold_start_inventory"]["by_provider"][provider]
+            inv_prov["skills"]["names"] = [f"{provider}-long-skill-name-{i:02d}" for i in range(12)]
+        snap["privacy"]["mode"] = "local_labels"
+        consumption = evaluate_consumption(snap, None)
+        findings = diagnose_snapshot(snap, consumption=consumption)
+        threads = top_threads(snap)
+        self.assertEqual(len(findings), 3)
+        self.assertEqual(len(threads), 3)
+
+        raw = compact_json(snap, findings, threads, expanded=True, consumption=consumption)
+        self.assertLess(len(raw.encode("utf-8")), 8000)
+        compact = json.loads(raw)
+        self.assertEqual(set(compact["consumption"]["by_provider"]), set(providers))
+        attr = compact["error_attribution"]
+        self.assertTrue(attr["by_tool"])
+        self.assertEqual(attr["top_block_reasons"]["bash_var_uncheckable"], 48)
+        self.assertEqual(attr["top_block_reasons"]["approval_required"], 96)

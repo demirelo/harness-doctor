@@ -835,6 +835,23 @@ class PrivacyTests(unittest.TestCase):
                     self.assertEqual(cli_main([*sessions, *flags]), 0)
                 self.assertEqual("transcript-label-fixture" in tty.getvalue(), revealed)
 
+    def test_revealed_inventory_names_are_capped_in_text_output(self):
+        for idx in range(10):
+            skill = self.claude / f"skills/revealed-skill-{idx:02d}/SKILL.md"
+            skill.parent.mkdir(parents=True, exist_ok=True)
+            skill.write_text("---\ndescription: short skill\n---\n", encoding="utf-8")
+        write_log(self.claude / "projects/thread.jsonl", [{
+            "type": "assistant", "timestamp": self.timestamp,
+            "message": {"usage": {"input_tokens": 5_000}, "content": [{"type": "text", "text": "ok"}]},
+        }])
+        res = self.run_cli("doctor", "--providers", "claude-code", "--reveal")
+        self.assertEqual((res.returncode, res.stderr), (0, ""))
+        self.assertIn(", +4 more", res.stdout)
+        for idx in range(6):
+            self.assertIn(f"revealed-skill-{idx:02d}", res.stdout)
+        for idx in range(6, 10):
+            self.assertNotIn(f"revealed-skill-{idx:02d}", res.stdout)
+
     def test_thresholds_privacy_refuses_unrelated_targets_and_canary_leak(self):
         canaries = self.canary_inputs()
         tpath = self.temp / "configs" / "thresholds.json"

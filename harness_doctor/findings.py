@@ -70,6 +70,9 @@ class Finding:
 
     def as_dict(self) -> dict:
         result = asdict(self)
+        for key in ("observed", "threshold"):
+            if isinstance(result[key], float):
+                result[key] = round(result[key], 6)
         culprits = [{key: value for key, value in row.items() if value is not None} for row in self.culprits]
         result["culprits"] = [row for row in culprits if row]
         for lever in result["levers"]:
@@ -412,7 +415,11 @@ def top_threads(snapshot: dict) -> list[dict]:
 
 
 def _concise(row: dict) -> dict:
-    return {key: round(row[key], 6) if isinstance(row[key], float) else row[key] for key in SUMMARY_FIELDS}
+    return {
+        key: (round(row[key]) if key.endswith(("_tokens", "_per_tool")) else round(row[key], 6))
+        if isinstance(row[key], float) else row[key]
+        for key in SUMMARY_FIELDS
+    }
 
 
 def compact_json(
@@ -485,35 +492,64 @@ def compact_json(
             "by_category": errors["by_category"], "by_bucket": errors["by_bucket"],
             "friction_by_category": errors["friction_by_category"], "top_block_reasons": errors["top_block_reasons"],
             "api_errors": snapshot["overall"]["api_errors"],
-            "by_tool": dict(tools[:12]), "other_tool_errors": sum(count for _, count in tools[12:]),
-            "top_error_sessions": errors["top_error_sessions"][:3],
+            "by_tool": dict(tools[:8]), "other_tool_errors": sum(count for _, count in tools[8:]),
+            "top_error_sessions": [
+                {
+                    "provider": row["provider"],
+                    "session_hash": row["session_hash"],
+                    "tool_errors": row["tool_errors"],
+                    "friction_errors": row["friction_errors"],
+                    "hook_denials": row["hook_denials"],
+                    "api_errors": row["api_errors"],
+                    **({"top_category": next(iter(row["error_categories"]))} if row.get("error_categories") else {}),
+                }
+                for row in errors["top_error_sessions"][:3]
+            ],
         }
 
     def encode() -> str:
         return json.dumps(diagnosis, ensure_ascii=True, separators=(",", ":"), allow_nan=False) + "\n"
 
     name_limit = 12 if snapshot["privacy"]["mode"] == "local_labels" else 0
+    diag_keys = ("unreadable_files", "parse_warnings", "invalid_timestamps")
     output = encode()
     while len(output.encode("utf-8")) >= DIAGNOSIS_LIMIT:
-        if expanded and diagnosis["error_attribution"]["top_error_sessions"]:
-            diagnosis["error_attribution"]["top_error_sessions"].pop()
-        elif "by_provider" in diagnosis["consumption"]:
-            diagnosis["consumption"] = {"calibrated": compact_cons["calibrated"]}
-        elif len(diagnosis.get("local_sessions", [])) > 1:
-            diagnosis["local_sessions"].pop()
-        elif expanded and diagnosis["error_attribution"]["by_tool"]:
-            diagnosis["error_attribution"]["other_tool_errors"] += diagnosis["error_attribution"]["by_tool"].popitem()[1]
-        elif len(diagnosis.get("calibration_notes", [])) > 1:
-            diagnosis["calibration_notes"].pop()
-        elif name_limit:
+        if name_limit:
             name_limit //= 2
             diagnosis["inventory"] = limit_names(inventory, name_limit)
+        elif (status == "observed"
+              and any(key in row for row in diagnosis["coverage"].values() for key in diag_keys)
+              and all(row.get(key, 0) == 0 for row in diagnosis["coverage"].values() for key in diag_keys)):
+            diagnosis["coverage"] = {
+                name: {key: value for key, value in row.items() if key not in diag_keys}
+                for name, row in diagnosis["coverage"].items()
+            }
+        elif status == "observed" and any(len(row) > 1 for row in diagnosis["coverage"].values()):
+            diagnosis["coverage"] = {name: {"status": row["status"]} for name, row in coverage.items()}
+        elif expanded and len(diagnosis["error_attribution"]["top_error_sessions"]) > 1:
+            diagnosis["error_attribution"]["top_error_sessions"].pop()
+        elif expanded and len(diagnosis["error_attribution"]["by_tool"]) > 5:
+            diagnosis["error_attribution"]["other_tool_errors"] += diagnosis["error_attribution"]["by_tool"].popitem()[1]
+        elif len(diagnosis.get("local_sessions", [])) > 1:
+            diagnosis["local_sessions"].pop()
+        elif len(diagnosis.get("calibration_notes", [])) > 1:
+            diagnosis["calibration_notes"].pop()
+        elif len(diagnosis["top_threads"]) > 1:
+            diagnosis["top_threads"].pop()
+        elif expanded and diagnosis["error_attribution"]["top_error_sessions"]:
+            diagnosis["error_attribution"]["top_error_sessions"].pop()
+        elif expanded and diagnosis["error_attribution"]["by_tool"]:
+            diagnosis["error_attribution"]["other_tool_errors"] += diagnosis["error_attribution"]["by_tool"].popitem()[1]
+        elif "by_provider" in diagnosis["consumption"]:
+            diagnosis["consumption"] = {"calibrated": compact_cons["calibrated"]}
         elif diagnosis["top_threads"]:
             diagnosis["top_threads"].pop()
         elif diagnosis["findings"]:
             diagnosis["findings"].pop()
         elif diagnosis.get("local_sessions"):
             diagnosis.pop("local_sessions")
+        elif diagnosis.get("calibration_notes"):
+            diagnosis.pop("calibration_notes")
         else:
             # The fixed keys, bounded provider set, and scalar counters fit on their own.
             diagnosis["coverage"] = {name: {"status": row["status"]} for name, row in coverage.items()}
