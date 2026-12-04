@@ -17,7 +17,9 @@ from harness_doctor.cli import main
 from harness_doctor.adapters.base import Window
 from harness_doctor.adapters.codex import CodexAdapter
 from harness_doctor.delta import compute_delta, load_snapshot
-from harness_doctor.findings import compact_json, diagnose_snapshot, top_threads
+from harness_doctor.findings import Finding, Lever, Verify, compact_json, diagnose_snapshot, top_threads
+from harness_doctor.report_html import render_doctor_html
+from harness_doctor.suggestions import suggest_cuts
 from harness_doctor.inventory import cold_start_inventory
 from harness_doctor.metrics import _context_default, build_snapshot
 from harness_doctor.models import CollectedData, Coverage, HookMetric, Session, ToolMetric, TurnMetric
@@ -840,3 +842,171 @@ class DeltaTests(unittest.TestCase):
         self.assertFalse(any("block_reason" in item for item in pace.culprits))
         self.assertEqual(pace.verify.metric, "daily_tokens")
         self.assertEqual(pace.verify.command, "harness-doctor doctor --window 7d --providers claude-code")
+
+
+class SuggestionTests(unittest.TestCase):
+    def scan(self, *, hours, unused, hooks, over):
+        return {
+            "coverage_status": "observed",
+            "window": {"duration_hours": hours},
+            "cold_start_inventory": {"by_provider": {"claude-code": {
+                "mcp": {"usage": {"status": "no_calls_observed", "count": unused}},
+                "hooks": {"status": "known", "count": hooks},
+                "rules": {"lines_over_budget": over},
+            }}},
+        }
+
+    def test_short_window_hides_unused_mcp_and_keeps_config_cuts(self):
+        short = suggest_cuts(self.scan(hours=24, unused=3, hooks=4, over=12))
+        self.assertEqual([item["id"] for item in short], ["hook-dispatcher", "rules-index"])
+        hook, rules = short
+        self.assertNotIn("PreToolUse", hook["action"])
+        self.assertNotIn("has no hook", hook["action"])
+        self.assertIn("one event and one matcher", hook["action"])
+        self.assertIn("Verify that Read is unhooked", hook["action"])
+        self.assertIn("settings.json", hook["path"])
+        self.assertNotIn("every turn", rules["action"])
+        self.assertIn("rarely needed notes", rules["action"])
+        week = suggest_cuts(self.scan(hours=168, unused=1, hooks=3, over=0))
+        self.assertEqual([item["id"] for item in week], ["unused-mcp"])
+        self.assertIn("no attributed calls", week[0]["evidence"])
+        self.assertIn("plugins", week[0]["path"])
+        self.assertIn(".mcp.json", week[0]["path"])
+        self.assertNotIn("http", json.dumps(week))
+        quiet = suggest_cuts(self.scan(hours=168, unused=0, hooks=3, over=0))
+        self.assertEqual(quiet, [])
+
+    def test_compact_json_and_html_include_the_same_cuts(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        env = patch.dict(os.environ, {
+            "HOME": home.name, "USERPROFILE": home.name, "CODEX_HOME": home.name,
+            "CLAUDE_CONFIG_DIR": home.name, "HARNESS_DOCTOR_HOME": home.name,
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        report = snapshot(START, days=7)
+        report["recovery"] = ""
+        report["window"]["duration_hours"] = 168
+        report["cold_start_inventory"] = {"scope": "user-level only", "shared_skills": {}, "by_provider": {
+            "codex": {
+                "mcp": {"status": "known", "count": 2, "usage": {"status": "no_calls_observed", "count": 2},
+                        "observed_in_window": {"status": "known", "count": 0}},
+                "hooks": {"status": "known", "count": 4},
+                "rules": {"status": "known", "count": 1, "lines": 109, "tokens_estimate": 1,
+                          "lines_over_budget": 9},
+                "skills": {"status": "known", "count": 0},
+            },
+        }}
+        body = json.loads(compact_json(report, [], []))
+        self.assertEqual(
+            [item["id"] for item in body["suggestions"]],
+            ["unused-mcp", "hook-dispatcher", "rules-index"],
+        )
+        self.assertIn("config.toml", body["suggestions"][1]["path"])
+        html = render_doctor_html(report, [], [])
+        self.assertIn("Suggested cuts", html)
+        self.assertIn("unused-mcp", html)
+        self.assertIn("unhooked", html)
+        self.assertNotIn("PreToolUse", html)
+        self.assertNotIn("<script", html.lower())
+
+    def test_budget_pressure_omits_suggestions_and_keeps_finding_detail(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        env = patch.dict(os.environ, {
+            "HOME": home.name, "USERPROFILE": home.name, "CODEX_HOME": home.name,
+            "CLAUDE_CONFIG_DIR": home.name, "HARNESS_DOCTOR_HOME": home.name,
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        report = snapshot(START, days=7)
+        report["recovery"] = ""
+        report["window"]["duration_hours"] = 168
+        provider = {
+            "mcp": {"status": "known", "count": 2, "usage": {"status": "no_calls_observed", "count": 2},
+                    "observed_in_window": {"status": "known", "count": 0}},
+            "hooks": {"status": "known", "count": 4},
+            "rules": {"status": "known", "count": 1, "lines": 109, "tokens_estimate": 1,
+                      "lines_over_budget": 9},
+            "skills": {"status": "known", "count": 0},
+        }
+        report["cold_start_inventory"] = {
+            "scope": "user-level only", "shared_skills": {}, "by_provider": {"codex": provider},
+        }
+        finding = Finding(
+            id="fixture-detail", severity="low", provider="codex", title="Fixture detail stays",
+            observed=1.0, threshold=2.0, unit="tokens", denominator=1, culprits=[],
+            levers=[Lever("Keep the step", True, "logical/path", ["keep-this-step"])],
+            deletion_safety_check=None,
+            verify=Verify("avg_context_tokens", "harness-doctor doctor --window 7d", None),
+            evidence_note="keep-this-evidence-note",
+        )
+        low, high, chosen = 0, 12_000, None
+        while low <= high:
+            provider["review_note"] = "n" * ((low + high) // 2)
+            try:
+                body = json.loads(compact_json(report, [finding], []))
+            except ValueError:
+                high = (low + high) // 2 - 1
+                continue
+            omitted = body.get("omitted", [])
+            detail = body.get("findings") or [{}]
+            kept = (
+                "suggestions" in omitted and "suggestions" not in body
+                and "findings.prose" not in omitted
+                and detail[0].get("evidence_note") == "keep-this-evidence-note"
+                and detail[0].get("levers", [{}])[0].get("steps") == ["keep-this-step"]
+            )
+            if kept:
+                chosen = body
+                break
+            if "suggestions" in body:
+                low = (low + high) // 2 + 1
+            else:
+                high = (low + high) // 2 - 1
+        self.assertIsNotNone(chosen)
+        self.assertIn("suggestions", chosen["omitted"])
+        self.assertEqual(chosen["findings"][0]["evidence_note"], "keep-this-evidence-note")
+        self.assertEqual(chosen["findings"][0]["levers"][0]["steps"], ["keep-this-step"])
+
+    def test_full_json_prints_suggestions_the_snapshot_omits(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        root = Path(home.name)
+        codex = root / "codex"
+        (codex / "sessions").mkdir(parents=True)
+        (codex / "config.toml").write_text(
+            '[mcp_servers."private-mcp-canary"]\n'
+            + "".join(f"[[hooks.Event{index}.hooks]]\n" for index in range(4)),
+            encoding="utf-8",
+        )
+        (codex / "sessions" / "test.jsonl").write_text(
+            json.dumps({"type": "token_usage_record", "timestamp": START,
+                        "payload": {"usage": {"input_tokens": 3000}}}) + "\n",
+            encoding="utf-8",
+        )
+        env = patch.dict(os.environ, {
+            "HOME": home.name, "USERPROFILE": home.name, "CODEX_HOME": str(codex),
+            "CLAUDE_CONFIG_DIR": str(root / "claude"), "HARNESS_DOCTOR_HOME": str(root / "state"),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        until = datetime.fromtimestamp(START + 3600, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main(["doctor", "--providers", "codex", "--window", "24h", "--until", until,
+                         "--json", "--full"])
+        self.assertEqual((code, err.getvalue()), (0, ""))
+        report = json.loads(out.getvalue())
+        self.assertEqual(report["schema_version"], "0.3")
+        self.assertEqual([item["id"] for item in report["suggestions"]], ["hook-dispatcher"])
+        self.assertIn("config.toml", report["suggestions"][0]["path"])
+        self.assertNotIn("private-mcp-canary", out.getvalue())
+        saved = root / "snapshot.json"
+        save_out, save_err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(save_out), contextlib.redirect_stderr(save_err):
+            save_code = main(["doctor", "--providers", "codex", "--window", "24h", "--until", until,
+                              "--json", "--save", str(saved)])
+        self.assertEqual((save_code, save_err.getvalue()), (0, ""))
+        self.assertNotIn("suggestions", json.loads(saved.read_text(encoding="utf-8")))

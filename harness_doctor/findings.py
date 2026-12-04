@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from . import __version__
 from .errors import FRICTION
 from .metrics import STRAIN_AVERAGE, STRAIN_PEAK
+from .suggestions import suggest_cuts
 from .thresholds import COLD_P50, evaluate_consumption, resolve_threshold
 
 
@@ -503,6 +504,9 @@ def compact_json(
         "findings": [finding.as_dict() for finding in findings],
         "recovery": recovery,
     }
+    cuts = suggest_cuts(snapshot)
+    if cuts:
+        diagnosis["suggestions"] = cuts
     for key in ("local_sessions", "calibration_notes"):
         if snapshot.get(key):
             diagnosis[key] = snapshot[key].copy()
@@ -581,6 +585,9 @@ def compact_json(
         while len(diagnosis.get(field, [])) > 1 and over_budget():
             diagnosis[field].pop()
             mark(field)
+
+    if over_budget() and diagnosis.pop("suggestions", None) is not None:
+        mark("suggestions")
 
     # Keep measurements and verification commands when a finding's prose exceeds the budget.
     if over_budget() and diagnosis["findings"]:

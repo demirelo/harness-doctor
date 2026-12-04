@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0 · 2026-12-04
+
 - Reconciled delayed Codex usage records with cumulative checkpoints and turn order. Preserved the primary timestamp for paired records.
 - Counted Claude Code Stop hook executions, durations, and denials from summaries and matching attachments once per execution.
 - Reported inner Codex `exec` and `wait` nonzero process exits separately from tool failures and friction.
@@ -10,6 +12,7 @@
 - Marked budget trims in compact JSON with `omitted` and gave expanded error breakdowns and provider consumption priority.
 - Simplified the offline HTML UI by collapsing detailed finding metrics, cold-start breakdowns, top threads, inventory, error attribution, and per-provider delta tables by default using pure HTML `<details>` drawers.
 - Updated the README report preview so finding verification and secondary sections start collapsed.
+- Suggested a reversible cut when a seven-day scan shows an MCP server with no attributed calls, four or more hook commands, or a rules file over its line budget. The hook action applies only when commands share one event and one matcher. Shorter windows do not treat missing MCP calls as non-use. `doctor --json --full` includes the cuts. A saved snapshot does not.
 - Ignored stale calibrated thresholds from older metric definitions with an explicit recalibration warning, filtered Claude plugins by `enabledPlugins`, excluded `leadingTools`/missing fallback from prompt tool-definition medians, recovered truncated/multi-value Codex inner exit receipts, matched Claude Stop `blockingError.command` receipts cleanly, and expanded Claude Bash/approval block detection while excluding non-error oversized result notices.
 - Bumped metric definitions to version 4. Delta withholds affected Codex context and cache metrics and Claude Code hook metrics across versions 3 and 4.
 

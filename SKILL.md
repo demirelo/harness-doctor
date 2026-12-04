@@ -21,7 +21,14 @@ with the same arguments.
 - When `usage-pace` fires, compare token volume, quota use, and activity. Interpret `root_cause` and `drivers` as observational signals. Use a controlled comparison to test one suspected cause.
 - Read `findings[]`. Explain the first finding using its observed value,
   threshold, denominator, and evidence note.
-- If `findings` is empty, check `omitted` and coverage before reporting a quiet scan.
+- Read `suggestions[]` when it is present. Each item is one reversible cut
+  from this scan: an MCP server with no attributed calls, four or more hook
+  commands, or a rules file over its line budget. A window shorter than seven
+  days does not show the unused-MCP cut. Apply none of them until the user
+  agrees. Plain `doctor` prints every suggestion. `doctor --json --full` includes
+  them on that print. If `suggestions` is listed in `omitted`, use one of those
+  two. Compact `--json` can drop the key to stay within the size budget.
+- If `findings` is empty, check `suggestions`, `omitted`, and coverage before reporting a quiet scan.
 - Propose one lever with `reversible: true`. Use its logical config path.
   Check ownership, references, and rollback before suggesting any deletion.
 - Ask before editing any file or setting.

@@ -18,7 +18,7 @@
   <text x="430" y="23" text-anchor="middle" class="mono" font-size="12" fill="#94a3b8">harness-doctor doctor --window 24h --html report.html</text>
 
   <!-- Headline Coverage Bar -->
-  <text x="24" y="64" class="mono" font-size="12.5" font-weight="700" fill="#60a5fa">HARNESS DOCTOR 0.1.0</text>
+  <text x="24" y="64" class="mono" font-size="12.5" font-weight="700" fill="#60a5fa">HARNESS DOCTOR 0.2.0</text>
   <text x="192" y="64" class="mono" font-size="12" fill="#94a3b8">·  24h  ·  355 threads  ·  3 providers  ·</text>
   <text x="498" y="64" class="mono" font-size="12" font-weight="700" fill="#34d399">Coverage: observed</text>
   <text x="642" y="64" class="mono" font-size="12" fill="#94a3b8">·  3,042 stale skipped</text>

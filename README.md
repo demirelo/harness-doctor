@@ -85,7 +85,7 @@ Built-in thresholds act only as starting reference heuristics (`45,000` median m
 
 The consumption report shows token volume, reported quota use, and activity relative to the baseline. The `usage-pace` finding flags patterns that can guide a controlled test. The JSON keys `root_cause` and `drivers` retain their existing names and carry observational signals when the data supports them.
 
-`doctor --json --full` prints the schema 0.3 snapshot. `doctor --json --save [PATH]` keeps the compact diagnosis on stdout and writes the full snapshot to disk for `delta`. A bare `--save` writes under the state directory's `snapshots/` folder. An explicit path can replace an existing snapshot with a valid privacy block. Use a new path for other files, including older snapshots that lack the block.
+`doctor --json --full` prints the schema 0.3 snapshot. When the scan produced suggestions, that print includes them. `doctor --json --save [PATH]` keeps the compact diagnosis on stdout and writes the full snapshot to disk for `delta`. A saved snapshot does not add generated suggestions. A bare `--save` writes under the state directory's `snapshots/` folder. An explicit path can replace an existing snapshot with a valid privacy block. Use a new path for other files, including older snapshots that lack the block.
 
 State defaults to `~/.local/state/harness-doctor`. `HARNESS_DOCTOR_HOME` overrides `$XDG_STATE_HOME/harness-doctor` and the default. A saved salt keeps aliases stable. If no saved salt exists, a plain scan uses an in-memory salt. You can supply `HARNESS_DOCTOR_SALT` or its fallback `HARNESS_TELEMETRY_SALT`. Blank values are unset. Nonblank values must have at least 16 characters after trimming.
 
@@ -109,7 +109,9 @@ The inventory covers user rules, hooks, skills, and MCP configuration. For Claud
 
 Claude Code’s cold-start breakdown and inventory show the observed median skill count and listing token estimate from initial skill listings in main-thread transcripts. The listing estimate uses the character count divided by four. Prompt snapshots contribute sample counts, system prompt sizes, and tool-definition counts. The report keeps this evidence beside the static configuration inventory and records numeric metadata only.
 
-Static skill token estimates divide each frontmatter description length by four. The inventory shows the average description cost per skill and omits no-call skill counts for windows under seven days unless measured descriptions exceed 10% of the provider's main cold-start median. Antigravity uses `~/.gemini/config/hooks.json` and `~/.gemini/antigravity/mcp_config.json`, with `~/.gemini/settings.json` as a fallback for missing or empty files. [Candidate Methods](primitives/README.md)
+Static skill token estimates divide each frontmatter description length by four. The inventory shows the average description cost per skill and omits no-call skill counts for windows under seven days unless measured descriptions exceed 10% of the provider's main cold-start median. Antigravity uses `~/.gemini/config/hooks.json` and `~/.gemini/antigravity/mcp_config.json`, with `~/.gemini/settings.json` as a fallback for missing or empty files.
+
+A seven-day scan can suggest one reversible cut when a configured MCP server has no attributed calls, when four or more hook commands are configured, or when a rules file exceeds its line budget. A shorter window does not treat missing MCP calls as non-use. The report does not edit those settings. [Candidate Methods](primitives/README.md)
 
 ## Compare windows
 

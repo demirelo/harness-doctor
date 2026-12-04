@@ -8,6 +8,7 @@ from . import __version__
 from .delta import METRICS
 from .findings import Finding
 from .privacy import HTML_REPORT_MARKER
+from .suggestions import suggest_cuts
 from .thresholds import CONSUMPTION_SIGNALS
 
 RATE_FIELDS = {metric.name for metric in METRICS if metric.kind == "rate"}
@@ -361,6 +362,29 @@ def _render_findings(findings: list[Finding], fmt) -> str:
     return (
         f'<section class="section"><div class="section-head"><h2>Top findings</h2>'
         f'<span>Ranked by impact across observed providers</span></div>{"".join(cards)}</section>'
+    )
+
+
+def _render_suggestions(report: dict) -> str:
+    items = suggest_cuts(report)
+    if not items:
+        return ""
+    cards = []
+    for item in items:
+        cards.append(
+            f'<div class="card"><div class="finding-title">'
+            f'<span class="pill pill-info">{_esc(item["id"])}</span>'
+            f'<span>{_esc(item["provider"])}</span></div>'
+            f'<p style="margin-top:8px">{_esc(item["evidence"])}</p>'
+            f'<div class="action-box"><strong>Next step:</strong> {_esc(item["action"])}'
+            f' · <code>{_esc(item["path"])}</code></div>'
+            f'<p class="muted">Metric: <span class="mono">{_esc(item["metric"])}</span></p>'
+            f'<p class="muted">{_esc(item["safety"])}</p></div>'
+        )
+    return (
+        '<section class="section"><div class="section-head"><h2>Suggested cuts</h2>'
+        '<span>One reversible change, then measure</span></div>'
+        + "".join(cards) + "</section>"
     )
 
 
@@ -719,6 +743,7 @@ def render_doctor_html(
         table,
         _render_consumption(report, consumption or report.get("consumption_analysis"), fmt),
         _render_findings(findings, fmt),
+        _render_suggestions(report),
         _render_cold_starts(report["cold_start_breakdown"], fmt),
         _render_threads(threads, fmt),
         _render_inventory(report["cold_start_inventory"], fmt),

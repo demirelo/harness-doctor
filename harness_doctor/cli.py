@@ -24,6 +24,7 @@ from .privacy import (
     LocalLabels, SaltError, SnapshotTargetError, run_salt, write_html_report, write_snapshot, write_thresholds,
 )
 from .report_html import render_delta_html, render_doctor_html
+from .suggestions import suggest_cuts
 from .thresholds import (
     COLD_P50,
     CONSUMPTION_SIGNALS,
@@ -340,6 +341,14 @@ def _doctor_text(
             print(f"    {_paint('Safety:', 'yellow', color=color)} {finding.deletion_safety_check}")
         when = f"  ·  Earliest UTC date {finding.verify.earliest_date}" if finding.verify.earliest_date else ""
         print(f"    {_paint('Verify:', 'dim', color=color)} {finding.verify.command}{when}")
+    suggestions = suggest_cuts(report)
+    if suggestions:
+        print(f"\n{_paint('Suggested cuts', 'bold', 'cyan', color=color)}")
+        for item in suggestions:
+            print(f"  {item['provider']:<13}  {item['id']}  {item['evidence']}")
+            print(f"    {_paint('Action:', 'cyan', color=color)} {item['action']} · {item['path']}")
+            print(f"    {_paint('Metric:', 'dim', color=color)} {item['metric']}")
+            print(f"    {_paint('Safety:', 'yellow', color=color)} {item['safety']}")
     if threads:
         print(f"\n{_paint('Top threads', 'bold', 'cyan', color=color)}")
         model_w = max([min(28, len(row["model"])) for row in threads] + [12])
@@ -675,7 +684,11 @@ def _run(args) -> int:
         if labels is not None:
             report, findings = _local_doctor(report, findings, labels)
         if args.json and args.full:
-            print(json.dumps(report, allow_nan=False))
+            printed = dict(report)
+            cuts = suggest_cuts(report)
+            if cuts:
+                printed["suggestions"] = cuts
+            print(json.dumps(printed, allow_nan=False))
         elif args.json:
             sys.stdout.write(compact_json(report, findings, threads, expanded=args.errors, consumption=consumption))
         else:
