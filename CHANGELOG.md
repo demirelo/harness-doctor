@@ -2,10 +2,7 @@
 
 ## Unreleased
 
-- Added `unused-skills` (10+ uncalled skills over a seven-day window, or 50+ observed skills on turn 1 across skills, legacy `~/.claude/commands/`, `~/.agents/skills/`, and `enabledPlugins`) and `long-thread` (active transcripts at or above 200 MB, noting `modelSettings.<model>.autoCompactWindow` on Claude Code) to `suggestions[]`.
-- Expanded shell-block and `avg-context` finding levers, `SKILL.md`, `primitives/README.md`, and `README.md` with CLI helper isolation flags (`--no-session-persistence`, explicit read-only `--tools`, `--strict-mcp-config`, `--setting-sources ""`), `autoCompactWindow`, reversible skill archival, and a single copy-pasteable setup audit prompt.
-
-## 0.2.0 · 2026-12-04
+## 0.2.0 · 2026-12-07
 
 - Reconciled delayed Codex usage records with cumulative checkpoints and turn order. Preserved the primary timestamp for paired records.
 - Counted Claude Code Stop hook executions, durations, and denials from summaries and matching attachments once per execution.
@@ -14,8 +11,9 @@
 - Reported numeric Claude Code initial skill listing and prompt snapshot metadata alongside the static inventory.
 - Marked budget trims in compact JSON with `omitted` and gave expanded error breakdowns and provider consumption priority.
 - Simplified the offline HTML UI by collapsing detailed finding metrics, cold-start breakdowns, top threads, inventory, error attribution, and per-provider delta tables by default using pure HTML `<details>` drawers.
-- Updated the README report preview so finding verification and secondary sections start collapsed.
-- Suggested a reversible cut when a seven-day scan shows an MCP server with no attributed calls, four or more hook commands, or a rules file over its line budget. The hook action applies only when commands share one event and one matcher. Shorter windows do not treat missing MCP calls as non-use. `doctor --json --full` includes the cuts. A saved snapshot does not.
+- Updated the README report preview (`assets/banner-doctor.svg`) with collapsed detail drawers and the `Suggested cuts` preview.
+- Suggested reversible cuts (`suggestions[]`) when a scan shows an unused MCP server over seven days (`unused-mcp`), 10+ uncalled skills over seven days or 50+ observed turn-1 skills across skills, legacy `~/.claude/commands/`, `~/.agents/skills/`, and `enabledPlugins` (`unused-skills`), four or more hook commands (`hook-dispatcher`), a rules file over its line budget (`rules-index`), or an active transcript at or above 200 MB (`long-thread`, noting `modelSettings.<model>.autoCompactWindow` on Claude Code). `doctor --json --full` includes the cuts; saved snapshots do not.
+- Expanded shell-block and `avg-context` finding levers, `SKILL.md`, `primitives/README.md`, and `README.md` with CLI helper isolation flags (`--no-session-persistence`, explicit read-only `--tools`, `--strict-mcp-config`, `--setting-sources ""`), `autoCompactWindow`, reversible skill archival, and a single copy-pasteable setup audit prompt.
 - Ignored stale calibrated thresholds from older metric definitions with an explicit recalibration warning, filtered Claude plugins by `enabledPlugins`, excluded `leadingTools`/missing fallback from prompt tool-definition medians, recovered truncated/multi-value Codex inner exit receipts, matched Claude Stop `blockingError.command` receipts cleanly, and expanded Claude Bash/approval block detection while excluding non-error oversized result notices.
 - Bumped metric definitions to version 4. Delta withholds affected Codex context and cache metrics and Claude Code hook metrics across versions 3 and 4.
 
