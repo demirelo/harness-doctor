@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.2 · 2026-12-07
+
 - Added `stop_hook_denials` and `stop_hook_duration_ms_sum` to provider summaries. Stop blocks are counted apart from PreToolUse denials. Metric definitions stay at version `4`.
 - Suggested `quiet-stop-hook` when a seven-day window shows 100 or more Stop/SubagentStop hook runs with zero blocks. Older snapshots without `stop_hook_denials` never trigger it. Terminal, HTML, and `--errors --json` output show Stop blocks next to Stop hook runs.
 
