@@ -1010,3 +1010,55 @@ class SuggestionTests(unittest.TestCase):
                               "--json", "--save", str(saved)])
         self.assertEqual((save_code, save_err.getvalue()), (0, ""))
         self.assertNotIn("suggestions", json.loads(saved.read_text(encoding="utf-8")))
+
+    def test_unused_skills_and_long_thread_suggestions(self):
+        short_scan = {
+            "coverage_status": "observed",
+            "window": {"duration_hours": 24},
+            "by_provider": {"claude-code": {"transcript_max_session_mb": 199.9}},
+            "cold_start_inventory": {"by_provider": {"claude-code": {
+                "mcp": {"usage": {"status": "no_calls_observed", "count": 0}},
+                "skills": {"usage": {"status": "no_calls_observed", "count": 25}},
+                "plugin_skills": {"usage": {"status": "no_calls_observed", "count": 10}},
+                "hooks": {"status": "known", "count": 2},
+                "rules": {"lines_over_budget": 0},
+            }}},
+        }
+        self.assertEqual(suggest_cuts(short_scan), [])
+
+        observed_bloat = {
+            "coverage_status": "observed",
+            "window": {"duration_hours": 24},
+            "by_provider": {"claude-code": {"transcript_max_session_mb": 240.5}},
+            "cold_start_inventory": {"by_provider": {"claude-code": {
+                "mcp": {"usage": {"status": "no_calls_observed", "count": 0}},
+                "observed_startup": {
+                    "p50_initial_skill_count": 293.0,
+                    "p50_initial_skill_tokens_estimate": 7497.0,
+                },
+                "hooks": {"status": "known", "count": 2},
+                "rules": {"lines_over_budget": 0},
+            }}},
+        }
+        cuts = suggest_cuts(observed_bloat)
+        self.assertEqual([item["id"] for item in cuts], ["unused-skills", "long-thread"])
+        self.assertIn("293 skills", cuts[0]["evidence"])
+        self.assertIn("commands", cuts[0]["path"])
+        self.assertIn("autoCompactWindow", cuts[1]["action"])
+        self.assertIn("240.5 MB", cuts[1]["evidence"])
+
+        week_skills = {
+            "coverage_status": "observed",
+            "window": {"duration_hours": 168},
+            "by_provider": {"codex": {"transcript_max_session_mb": 215.0}},
+            "cold_start_inventory": {"by_provider": {"codex": {
+                "mcp": {"usage": {"status": "no_calls_observed", "count": 0}},
+                "skills": {"usage": {"status": "no_calls_observed", "count": 12}},
+                "hooks": {"status": "known", "count": 1},
+                "rules": {"lines_over_budget": 0},
+            }}},
+        }
+        week_cuts = suggest_cuts(week_skills)
+        self.assertEqual([item["id"] for item in week_cuts], ["unused-skills", "long-thread"])
+        self.assertIn("12 configured skills", week_cuts[0]["evidence"])
+        self.assertNotIn("autoCompactWindow", week_cuts[1]["action"])

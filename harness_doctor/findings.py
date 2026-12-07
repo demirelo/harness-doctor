@@ -174,8 +174,9 @@ def _provider_errors(sessions: list[dict]) -> tuple[list[dict], dict[str, int]]:
 def _block_lever(reasons: dict, paths: dict) -> Lever:
     reason = next(iter(reasons), None)
     if reason in ("bash_var_uncheckable", "bash_cd_before_vcs", "blocked_guard", "shell_syntax_block"):
-        return Lever("Review shell invocation rules", True, paths["hooks"],
-                     ["Check the shell guard for the reported reason. Test a direct command or set the working directory separately."])
+        return Lever("Review shell invocation rules or isolate automated CLI helpers", True, paths["hooks"],
+                     ["Check the shell guard for the reported reason. Test a direct command or set the working directory separately.",
+                      "If a scripted CLI helper triggers shell blocks, isolate it with --no-session-persistence, explicit read-only --tools, --strict-mcp-config, and --setting-sources \"\"."])
     if reason in ("approval_required", "auto_mode_denial", "permission_denied", "pretooluse_hook_block"):
         return Lever("Review the recorded hook or permission decision", True, paths["hooks"],
                      ["Check which rule applied. Request approval when required."])
@@ -201,8 +202,9 @@ def _checks(row: dict, sessions: list[dict], paths: dict, inventory: dict, share
     yield ("avg-context", "Large average prompt context", row.get("avg_context_tokens"), "tokens",
            row.get("context_count", 0),
            [{"p95_context_tokens": row.get("p95_context_tokens"), "prompt_tokens_sum": row.get("prompt_tokens_sum")}],
-           Lever("Split long tasks into bounded handoffs", True, paths["rules"],
-                 ["Start a fresh thread after major phases and keep rule/MCP instructions compact."]),
+           Lever("Split long tasks into bounded handoffs or cap auto-compaction", True, paths["hooks"],
+                 ["Start a fresh thread after major phases and keep rule/MCP instructions compact.",
+                  "In Claude Code settings.json, consider setting modelSettings.<model>.autoCompactWindow (for example 300000) to prevent runaway context growth."]),
            "avg_context_tokens", "Mean active context across turns with recorded token usage.")
     yield ("cache-waste", "High cache reads per tool", row["cache_read_per_tool"], "tokens/tool", completed,
            [{"cache_read_tokens": row["cache_read_sum"]}],

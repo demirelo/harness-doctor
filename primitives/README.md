@@ -7,10 +7,10 @@ Test one reversible change at a time. Choose a primary metric and compare seven-
 For a trusted, self-contained prompt that needs no project configuration, try this invocation.
 
 ```sh
-claude --bare -p --no-session-persistence 'Summarize the supplied text in five lines.' < input.txt
+claude -p --no-session-persistence --tools "Read,Grep,Glob" --allowedTools "Read,Grep,Glob" --disallowedTools "Bash,Write,Edit" --strict-mcp-config --setting-sources "" 'Summarize the supplied text in five lines.' < input.txt
 ```
 
-Check that the helper has the instructions and tools it needs. A helper that skips session persistence may leave no transcript for Harness Doctor. Measure its output quality and turnaround separately. [Claude Code CLI flags](https://code.claude.com/docs/en/cli-reference)
+Or use `--bare -p --no-session-persistence` for minimal trusted prompts. Check that the helper has the instructions and tools it needs. A helper that skips session persistence leaves no transcript for Harness Doctor; evaluate its impact using per-turn/per-tool ratios (and friction rate) rather than raw session/token totals, and measure output quality and turnaround separately. [Claude Code CLI flags](https://code.claude.com/docs/en/cli-reference)
 
 ## Test a shorter handoff
 
@@ -28,6 +28,8 @@ Track `main_cold_start_avg_context_tokens` or `main_cold_start_avg_cache_write_t
 
 - **Unused MCP server.** Seven days with no attributed calls marks a server for review. That record does not show the server prompt cost or later need. Disable one server, keep a backup, and measure `main_cold_start_avg_context_tokens`.
 - **Hook dispatcher.** Four or more configured hook commands are a review candidate. Combine commands only when they share one event and one matcher. Verify that `Read` is unhooked before a p50 comparison. Measure the same hooked tool before and after. `hook_latency_p50_ms` describes all hook commands together.
+- **Unused skills / startup bloat (`unused-skills`).** Seven days with 10 or more uncalled skills, or an observed startup listing of 50 or more skills on turn 1, marks skills/commands for review. Check `~/.claude/skills/`, `~/.claude/commands/`, `~/.agents/skills/`, and `enabledPlugins`. Move unused directories reversibly to an archive folder or Trash (never hard-delete) and compare one fresh main thread.
+- **Oversized long-lived threads (`long-thread`).** Active transcripts at or above 200 MB drive high `cache_read_per_tool` and slow resume. Rotate coordinator threads onto a fresh handoff and, on Claude Code, consider capping `modelSettings.<model>.autoCompactWindow` (for example `300000`) in `settings.json`.
 - **Rules budget.** When the rules file is over its line budget, keep the active file inside the budget. Move rarely needed notes out of that file. A later lookup uses tokens on the turns that need those notes. The line count shows a budget overrun.
 
 These cuts stay suggestions. The doctor does not edit configuration.

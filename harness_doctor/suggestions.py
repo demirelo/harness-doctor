@@ -1,41 +1,53 @@
 """Reversible cuts suggested from a local scan.
 
-The cues come from a measured guardrail audit: unused MCP servers, many hook
-commands, and rules files over a line budget. A suggestion names a candidate
-for this window. It does not change configuration. Measure latency, context
-size, or token use after a change.
+The cues come from a measured guardrail audit: unused MCP servers, large unused
+skill or command sets, many hook commands, rules files over a line budget, and
+oversized long-lived threads. A suggestion names a candidate for this window.
+It does not change configuration. Measure latency, context size, or token use
+after a change.
 """
 
 from __future__ import annotations
 
 MIN_MCP_WINDOW_HOURS = 168
+MIN_SKILL_WINDOW_HOURS = 168
+UNUSED_SKILL_CUT_AT = 10
+OBSERVED_SKILL_CUT_AT = 50
 HOOK_DISPATCH_AT = 4
+LONG_THREAD_MB_AT = 200.0
 SAFETY = "Check ownership, references, and rollback before disabling anything. Change one setting and keep a backup."
 PATHS = {
     "claude-code": {
         "rules": "$CLAUDE_CONFIG_DIR/CLAUDE.md or ~/.claude/CLAUDE.md",
         "hooks": "$CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json",
         "mcp": "$CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json, ~/.claude.json, project .mcp.json, or enabled plugins",
+        "skills": "$CLAUDE_CONFIG_DIR/skills, ~/.claude/commands, ~/.agents/skills, or enabledPlugins in settings.json",
+        "threads": "$CLAUDE_CONFIG_DIR/settings.json (modelSettings.<model>.autoCompactWindow) or start a fresh thread",
     },
     "codex": {
         "rules": "$CODEX_HOME/AGENTS.md or ~/.codex/AGENTS.md",
         "hooks": "$CODEX_HOME/hooks.json or ~/.codex/hooks.json, and [[hooks]] in $CODEX_HOME/config.toml or ~/.codex/config.toml",
         "mcp": "$CODEX_HOME/config.toml or ~/.codex/config.toml",
+        "skills": "$CODEX_HOME/skills, ~/.codex/skills, or ~/.agents/skills",
+        "threads": "$CODEX_HOME/AGENTS.md or start a fresh thread",
     },
     "antigravity": {
         "rules": "~/.gemini/GEMINI.md",
         "hooks": "~/.gemini/config/hooks.json or ~/.gemini/settings.json",
         "mcp": "~/.gemini/antigravity/mcp_config.json or ~/.gemini/settings.json",
+        "skills": "~/.gemini/config/skills, ~/.gemini/skills, or ~/.agents/skills",
+        "threads": "~/.gemini/GEMINI.md or start a fresh thread",
     },
 }
 
 
 def suggest_cuts(snapshot: dict) -> list[dict]:
-    """Return evidence-backed cuts. Unused MCP requires a seven-day window."""
+    """Return evidence-backed cuts. Unused MCP and unused skills require a seven-day window."""
     if snapshot.get("coverage_status") not in ("observed", "partial_coverage"):
         return []
     hours = snapshot.get("window", {}).get("duration_hours") or 0
     inventory = snapshot.get("cold_start_inventory") or {}
+    by_provider = snapshot.get("by_provider") or {}
     suggestions = []
     for provider, inv in inventory.get("by_provider", {}).items():
         paths = PATHS.get(provider)
@@ -52,6 +64,30 @@ def suggest_cuts(snapshot: dict) -> list[dict]:
                 f"{unused} configured MCP {noun} no attributed calls in this window.",
                 "Review one unused server. Back up the MCP config and disable that one server.",
                 paths["mcp"], "main_cold_start_avg_context_tokens",
+            ))
+        unused_skills = 0
+        for key in ("skills", "plugin_skills"):
+            sk_usage = (inv.get(key) or {}).get("usage") or {}
+            count = sk_usage.get("count")
+            if sk_usage.get("status") == "no_calls_observed" and isinstance(count, int):
+                unused_skills += count
+        startup = inv.get("observed_startup") or {}
+        observed_skills = startup.get("p50_initial_skill_count")
+        observed_tokens = startup.get("p50_initial_skill_tokens_estimate")
+        has_observed_bloat = isinstance(observed_skills, (int, float)) and observed_skills >= OBSERVED_SKILL_CUT_AT
+        if (hours >= MIN_SKILL_WINDOW_HOURS and unused_skills >= UNUSED_SKILL_CUT_AT) or has_observed_bloat:
+            parts = []
+            if hours >= MIN_SKILL_WINDOW_HOURS and unused_skills >= UNUSED_SKILL_CUT_AT:
+                parts.append(f"{unused_skills} configured skills have no attributed calls in this window.")
+            if has_observed_bloat:
+                tok_note = f" (~{int(observed_tokens)} tokens)" if isinstance(observed_tokens, (int, float)) else ""
+                parts.append(f"Observed startup loads {int(observed_skills)} skills{tok_note} on turn 1.")
+            suggestions.append(_item(
+                "unused-skills", provider,
+                " ".join(parts),
+                "Archive unused skill or slash-command directories (mv to an archive folder or Trash, never hard-delete) "
+                "or disable an unused plugin, then compare one fresh main thread.",
+                paths["skills"], "main_cold_start_avg_context_tokens",
             ))
         hooks = (inv.get("hooks") or {}).get("count")
         if isinstance(hooks, int) and hooks >= HOOK_DISPATCH_AT:
@@ -73,6 +109,19 @@ def suggest_cuts(snapshot: dict) -> list[dict]:
                 "Move rarely needed notes out of that file. "
                 "A later lookup uses tokens on the turns that need those notes.",
                 paths["rules"], "main_cold_start_avg_context_tokens",
+            ))
+        max_mb = (by_provider.get(provider) or {}).get("transcript_max_session_mb")
+        if isinstance(max_mb, (int, float)) and max_mb >= LONG_THREAD_MB_AT:
+            cap_hint = (
+                " Set modelSettings.<model>.autoCompactWindow (for example 300000) to bound active context."
+                if provider == "claude-code" else ""
+            )
+            suggestions.append(_item(
+                "long-thread", provider,
+                f"Largest active transcript is {max_mb:.1f} MB (threshold {LONG_THREAD_MB_AT:.0f} MB).",
+                "Rotate long-lived coordinator threads onto a fresh handoff and archive completed transcripts."
+                + cap_hint,
+                paths["threads"], "cache_read_per_tool",
             ))
     return suggestions
 

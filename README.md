@@ -111,7 +111,7 @@ Claude Code’s cold-start breakdown and inventory show the observed median skil
 
 Static skill token estimates divide each frontmatter description length by four. The inventory shows the average description cost per skill and omits no-call skill counts for windows under seven days unless measured descriptions exceed 10% of the provider's main cold-start median. Antigravity uses `~/.gemini/config/hooks.json` and `~/.gemini/antigravity/mcp_config.json`, with `~/.gemini/settings.json` as a fallback for missing or empty files.
 
-A seven-day scan can suggest one reversible cut when a configured MCP server has no attributed calls, when four or more hook commands are configured, or when a rules file exceeds its line budget. A shorter window does not treat missing MCP calls as non-use. The report does not edit those settings. [Candidate Methods](primitives/README.md)
+A seven-day scan can suggest reversible cuts when a configured MCP server has no attributed calls (`unused-mcp`), when 10 or more skills have no attributed calls or observed turn-1 startup loads 50+ skills (`unused-skills`), when four or more hook commands are configured (`hook-dispatcher`), when a rules file exceeds its line budget (`rules-index`), or when an active transcript reaches 200 MB (`long-thread`). Shorter windows never treat quiet MCP servers or static skills as unused. The report does not edit those settings. [Candidate Methods](primitives/README.md)
 
 ## Compare windows
 
