@@ -801,3 +801,47 @@ class TestWindowAccounting(unittest.TestCase):
         xrep = build_snapshot(CodexAdapter([self.root]).collect(self.start, self.end), "100s", self.start, self.end, ["codex"])
         self.assertEqual(xrep["error_attribution"]["inner_nonzero_process_exits"], 2)
         self.assertEqual(xrep["overall"]["tool_errors"], 0)
+
+
+class RemotePathTests(unittest.TestCase):
+    UNC = ("\\\\server\\share\\repo", "//server/share/repo", "\\\\?\\C:\\repo", "\\\\.\\pipe\\x",
+           "\\\\?\\UNC\\server\\share")
+
+    def test_unc_and_device_paths_never_reach_filesystem_io(self):
+        from unittest.mock import patch
+        from harness_doctor import inventory
+        from harness_doctor.adapters.base import remote_path
+        from harness_doctor.models import Session
+
+        adapter = CodexAdapter([], salt="16-character-minimum")
+        for value in self.UNC:
+            with self.subTest(value=value):
+                self.assertTrue(remote_path(value))
+                session = Session("sess", "")
+                adapter.set_project(session, value)
+                self.assertIsNone(session.project_path)
+                self.assertTrue(session.project_hash.startswith("proj_"))
+        self.assertFalse(remote_path("/home/user/repo"))
+        self.assertFalse(remote_path("C:\\Users\\repo"))
+
+        opened = []
+        real_json = inventory._json
+
+        def record(path, fallback=None):
+            opened.append(str(path))
+            return real_json(path, fallback)
+
+        with tempfile.TemporaryDirectory() as temp, patch.object(inventory, "_json", record):
+            local = Path(temp)
+            projects = {Path(value) for value in self.UNC} | {local}
+            servers = inventory._claude_servers(({}, {}), projects, set())
+            self.assertEqual(servers, set())
+            registry = {"plugins": {"remote@market": [{"installPath": value} for value in self.UNC]}}
+            (local / "installed_plugins.json").write_text(json.dumps(registry), encoding="utf-8")
+            files, plugin_servers, known = inventory._claude_plugins(local, {"enabledPlugins": {"remote@market": True}})
+            self.assertEqual((files, plugin_servers, known), ([], set(), True))
+        self.assertTrue(opened)
+        for path in opened:
+            self.assertFalse(remote_path(path), path)
+            self.assertNotIn("server", path)
+            self.assertNotIn("pipe", path)

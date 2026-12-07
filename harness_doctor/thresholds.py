@@ -65,6 +65,10 @@ BASELINE_FIELDS = (
     "agent_or_env_rate",
     "strained_thread_rate",
 )
+BASELINE_KEYS = frozenset((*BASELINE_FIELDS, "active_day_max_non_cache", "active_day_max_total",
+                           "subagent_turn_share", "compaction_rate"))
+WINDOW_KEYS = {"label": str, "since_utc": str, "until_utc": str, "duration_hours": (int, float),
+               "active_days": (int, float)}
 
 
 def default_thresholds_path() -> Path:
@@ -110,11 +114,18 @@ def _validate_baseline_map(raw: object) -> dict[str, float]:
         raise ValueError("Invalid baseline block.")
     cleaned = {}
     for key, value in raw.items():
-        if isinstance(key, str) and value is not None:
+        if key in BASELINE_KEYS and value is not None:
             if not _valid_number(value, allow_zero=True):
                 raise ValueError("Invalid baseline value.")
             cleaned[key] = float(value)
     return cleaned
+
+
+def _validate_window(raw: object) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    return {key: value for key, value in raw.items()
+            if key in WINDOW_KEYS and isinstance(value, WINDOW_KEYS[key]) and not isinstance(value, bool)} or None
 
 
 def load_thresholds(path: Path | None = None, *, explicit: bool = False) -> dict | None:
@@ -159,7 +170,7 @@ def load_thresholds(path: Path | None = None, *, explicit: bool = False) -> dict
             else None
         ),
         "updated_at": document.get("updated_at") if isinstance(document.get("updated_at"), str) else None,
-        "calibrated_window": document.get("calibrated_window") if isinstance(document.get("calibrated_window"), dict) else None,
+        "calibrated_window": _validate_window(document.get("calibrated_window")),
         "thresholds": {"global": global_rules, "by_provider": by_provider},
         "baseline": baseline,
     }
@@ -293,9 +304,7 @@ def _extract_baseline(summary: dict, cons_summary: dict, active: list[tuple[dict
             "subagent_turn_share": sum(day.get("subagent_turns", 0) for day, _ in active) / turns,
             "compaction_rate": sum(day.get("compactions", 0) for day, _ in active) / turns,
         })
-    fields = (*BASELINE_FIELDS, "active_day_max_non_cache", "active_day_max_total",
-              "subagent_turn_share", "compaction_rate")
-    return {field: round(float(merged[field]), 6) for field in fields
+    return {field: round(float(merged[field]), 6) for field in sorted(BASELINE_KEYS)
             if _valid_number(merged.get(field), allow_zero=True)}
 
 

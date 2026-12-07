@@ -187,8 +187,18 @@ def _block_lever(reasons: dict, paths: dict) -> Lever:
                  ["Use --errors to select one repeated failure. Check the input against the tool requirements."])
 
 
+def _context_lever(provider: str, paths: dict) -> Lever:
+    if provider == "claude-code":
+        return Lever("Split long tasks into bounded handoffs or cap auto-compaction", True, paths["hooks"],
+                     ["Start a fresh thread after major phases and keep rule/MCP instructions compact.",
+                      "In Claude Code settings.json, consider setting modelSettings.<model>.autoCompactWindow "
+                      "(for example 300000) to prevent runaway context growth."])
+    return Lever("Split long tasks into bounded handoffs", True, paths["rules"],
+                 ["Start a fresh thread after major phases and keep rule/MCP instructions compact."])
+
+
 def _checks(row: dict, sessions: list[dict], paths: dict, inventory: dict, shared: dict, breakdown: dict,
-            error_culprits: list[dict], reasons: dict):
+            error_culprits: list[dict], reasons: dict, provider: str = ""):
     completed = row["completed_tool_calls"]
     yield _cold_start(row, paths, inventory, shared, breakdown)
     yield ("tool-errors", "Harness friction", row["friction_rate"], "rate", completed,
@@ -202,9 +212,7 @@ def _checks(row: dict, sessions: list[dict], paths: dict, inventory: dict, share
     yield ("avg-context", "Large average prompt context", row.get("avg_context_tokens"), "tokens",
            row.get("context_count", 0),
            [{"p95_context_tokens": row.get("p95_context_tokens"), "prompt_tokens_sum": row.get("prompt_tokens_sum")}],
-           Lever("Split long tasks into bounded handoffs or cap auto-compaction", True, paths["hooks"],
-                 ["Start a fresh thread after major phases and keep rule/MCP instructions compact.",
-                  "In Claude Code settings.json, consider setting modelSettings.<model>.autoCompactWindow (for example 300000) to prevent runaway context growth."]),
+           _context_lever(provider, paths),
            "avg_context_tokens", "Mean active context across turns with recorded token usage.")
     yield ("cache-waste", "High cache reads per tool", row["cache_read_per_tool"], "tokens/tool", completed,
            [{"cache_read_tokens": row["cache_read_sum"]}],
@@ -368,7 +376,8 @@ def diagnose_snapshot(
         shared = inventory.get("shared_skills", {})
         errors, reasons = _provider_errors(sessions)
         breakdown = snapshot.get("cold_start_breakdown", {}).get(provider, {})
-        for check in _checks(row, sessions, CONFIG[provider], prov_inv, shared, breakdown, errors, reasons):
+        for check in _checks(row, sessions, CONFIG[provider], prov_inv, shared, breakdown, errors, reasons,
+                              provider):
             key, title, observed, unit, denominator, culprits, lever, metric, note = check
             resolved_thr, thr_src, thr_intent = resolve_threshold(thresholds, provider, metric)
             if resolved_thr is None:
@@ -546,9 +555,12 @@ def compact_json(
             diagnosis["omitted"] = omitted
         return json.dumps(diagnosis, ensure_ascii=True, separators=(",", ":"), allow_nan=False) + "\n"
 
+    def size(text: str) -> int:
+        # ensure_ascii makes each character one UTF-8 byte; Windows text stdout writes each newline as CRLF.
+        return len(text) + text.count("\n")
+
     def over_budget() -> bool:
-        # ensure_ascii makes each character one UTF-8 byte.
-        return len(encode()) >= DIAGNOSIS_LIMIT
+        return size(encode()) >= DIAGNOSIS_LIMIT
 
     name_limit = 12 if snapshot["privacy"]["mode"] == "local_labels" else 0
     while name_limit and over_budget():
@@ -588,8 +600,15 @@ def compact_json(
             diagnosis[field].pop()
             mark(field)
 
-    if over_budget() and diagnosis.pop("suggestions", None) is not None:
+    if diagnosis.get("suggestions") and over_budget():
+        for item in diagnosis["suggestions"]:
+            item.pop("safety", None)
+        mark("suggestions.safety")
+    while diagnosis.get("suggestions") and over_budget():
+        diagnosis["suggestions"].pop()
         mark("suggestions")
+    if "suggestions" in diagnosis and not diagnosis["suggestions"]:
+        del diagnosis["suggestions"]
 
     # Keep measurements and verification commands when a finding's prose exceeds the budget.
     if over_budget() and diagnosis["findings"]:
@@ -620,6 +639,6 @@ def compact_json(
         }
         mark("inventory")
     output = encode()
-    if len(output) >= DIAGNOSIS_LIMIT:
+    if size(output) >= DIAGNOSIS_LIMIT:
         raise ValueError("Diagnosis exceeds its output budget")
     return output

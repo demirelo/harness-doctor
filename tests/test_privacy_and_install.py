@@ -434,6 +434,34 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(install("--force").returncode, 0)
         self.assertTrue(binary.is_symlink())
 
+    @unittest.skipUnless(os.name == "posix" and shutil.which("sh"), "POSIX installer")
+    def test_installer_force_refuses_to_replace_its_own_checkout(self):
+        checkout = self.home / ".agents/skills/harness-doctor"
+        shutil.copytree(REPO, checkout, ignore=shutil.ignore_patterns(
+            ".git", ".local", "__pycache__", "*.profraw", ".venv",
+        ))
+        before = sorted(str(path.relative_to(checkout)) for path in checkout.rglob("*"))
+        for options in ((), ("--force",), ("--force", "--dry-run")):
+            with self.subTest(options=options):
+                result = subprocess.run(["sh", str(checkout / "scripts/install-skill.sh"), *options],
+                                        cwd=self.home, env=self.env, capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("overlaps the checkout", result.stderr)
+                self.assertEqual(sorted(str(path.relative_to(checkout)) for path in checkout.rglob("*")), before)
+                self.assertTrue((checkout / "scripts/install-skill.sh").is_file())
+        nested = self.home / "outer"
+        inner = nested / "clone"
+        shutil.copytree(REPO, inner, ignore=shutil.ignore_patterns(
+            ".git", ".local", "__pycache__", "*.profraw", ".venv",
+        ))
+        link = self.home / ".agents/skills/harness-doctor"
+        shutil.rmtree(link)
+        link.symlink_to(nested, target_is_directory=True)
+        result = subprocess.run(["sh", str(inner / "scripts/install-skill.sh"), "--force"],
+                                cwd=self.home, env=self.env, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((inner / "scripts/install-skill.sh").is_file())
+
     def test_strict_models_builtin_tools_and_salted_mcp_server_group(self):
         salt = "16-character-minimum"
         for value in ("gpt-client-private-canary", "claude-internal-foo", "gemini-acme-ft", "acme-internal-gpt",

@@ -88,5 +88,5 @@ git tag -a "$TAG" -m "Harness Doctor $TAG"
 
 echo ""
 echo "Tagged $TAG locally. Next steps:"
-echo "  1. Push:    git push origin $TAG"
+echo "  1. Push:    git push origin main \"$TAG\""
 echo "  2. Publish: gh release create $TAG --title \"$TAG\" --generate-notes"

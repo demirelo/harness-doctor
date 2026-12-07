@@ -28,22 +28,28 @@ with the same arguments.
   oversized long-lived thread (`long-thread`, >=200 MB). Windows shorter than
   seven days suppress unused-MCP and static unused-skill cuts (though observed
   startup listings >=50 skills still surface). Apply none until the user
-  agrees. Plain `doctor` prints every suggestion. `doctor --json --full`
-  includes them on that print. If `suggestions` is listed in `omitted`, use one
-  of those two. Compact `--json` can drop the key to stay within the size budget.
+  agrees. Plain `doctor` prints every suggestion. Compact `--json` trims the
+  repeated `safety` text first (`suggestions.safety` in `omitted`), then drops
+  suggestions from the end to stay within the size budget (`suggestions` in
+  `omitted`). In that case, run plain `doctor` to read every cut. `doctor --json
+  --full` also includes them, but its output is large.
 - When `observed_startup.p50_initial_skill_count` exceeds the static skill
   inventory on Claude Code, inspect legacy `~/.claude/commands/`, shared
   `~/.agents/skills/`, and `enabledPlugins` in `settings.json` alongside
-  `~/.claude/skills/`. Prefer reversible archival (`mv` to an archive folder or
-  `~/.Trash`, never hard-delete).
+  `~/.claude/skills/`. Prefer reversible archival: move the directory to a
+  private archive folder outside every discovery path and write a restore
+  `MANIFEST.json`. Never hard-delete.
 - When `avg-context`, `ctx-bloat`, or `long-thread` fires on Claude Code, check
   `modelSettings.<model>.autoCompactWindow` (e.g., `300000`) in `settings.json`
   alongside rotating multi-day threads onto a fresh handoff.
 - When automated CLI helper scripts drive shell parser blocks or cold-start
-  waste, isolate them with `--no-session-persistence`, explicit `--tools` /
-  `--disallowedTools`, `--strict-mcp-config`, and `--setting-sources ""`. Note
-  that disabling persistence removes those helper runs from transcript counts,
-  so evaluate gains with per-turn/per-tool ratios rather than raw volume drops.
+  waste, isolate them per harness. For Claude Code (`claude -p`), use
+  `--no-session-persistence`, a minimal `--tools` list, `--strict-mcp-config`,
+  and `--setting-sources`. For Codex (`codex exec`), use `--ephemeral`. Review
+  each helper's required tools, settings, servers, and resume behavior before
+  proposing a flag. Disabling persistence removes those helper runs from
+  transcript counts, so evaluate gains with per-turn/per-tool ratios rather than
+  raw volume drops.
 - If `findings` is empty, check `suggestions`, `omitted`, and coverage before reporting a quiet scan.
 - Propose one lever with `reversible: true`. Use its logical config path.
   Check ownership, references, and rollback before suggesting any deletion.

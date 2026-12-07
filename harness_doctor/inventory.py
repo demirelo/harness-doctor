@@ -7,7 +7,7 @@ import os
 import re
 from pathlib import Path
 
-from .adapters.base import config_root, mapping, objects
+from .adapters.base import config_root, mapping, objects, remote_path
 from .adapters.codex import MCP_UNATTRIBUTED
 from .models import CollectedData
 from .privacy import LocalLabels, mcp_server_label, pseudonymize
@@ -17,6 +17,7 @@ TOML_KEY = r"""(?:[A-Za-z0-9_-]+|"(?:(?:\\.)|[^"\\])*"|'[^']*')"""
 MCP_HEADER = re.compile(rf"^\s*\[\s*mcp_servers\s*\.\s*({TOML_KEY})(?=\s*[.\]])")
 HOOK_HEADER = re.compile(rf"^\s*\[\[\s*hooks\s*\.\s*{TOML_KEY}\s*\.\s*hooks\s*\]\]")
 DESCRIPTION = re.compile(r"^description\s*:\s*(.*)$")
+NAME = re.compile(r"^name\s*:\s*(.*)$")
 
 
 def _read(path: Path) -> str | None:
@@ -45,9 +46,14 @@ def _count(count: int | None) -> dict:
     return {"status": "unknown" if count is None else "known", "count": count}
 
 
+def _command_hook(entry: dict) -> bool:
+    # Prompt-type hooks run no shell command, so a dispatcher cannot absorb them.
+    return entry.get("type", "command") == "command" or "command" in entry
+
+
 def _hooks(config: dict) -> int:
     return sum(
-        len(objects(group.get("hooks"))) if "hooks" in group else int("command" in group)
+        sum(map(_command_hook, objects(group.get("hooks")))) if "hooks" in group else int("command" in group)
         for groups in mapping(config.get("hooks")).values() for group in objects(groups)
     )
 
@@ -97,6 +103,21 @@ def _description_tokens(path: Path) -> int:
     return len(value) // 4
 
 
+def _frontmatter_name(path: Path) -> str | None:
+    with path.open("rb") as stream:
+        if stream.readline().strip() != b"---":
+            return None
+        for raw in stream:
+            if raw.rstrip(b"\r\n") in (b"---", b"..."):
+                return None
+            if match := NAME.match(raw.decode("utf-8")):
+                value = re.split(r"\s+#", match[1].strip(), maxsplit=1)[0].strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                    value = value[1:-1]
+                return value or None
+    return None
+
+
 def _skill_files(roots: list[Path]):
     for root in roots:
         try:
@@ -130,6 +151,13 @@ def _skills(files, salt: str, excluded: set[Path]) -> tuple[dict, dict[Path, set
                     readable_descriptions = False
                 found[path] = set()
             found[path].add(pseudonymize("skill", name, salt, 12))
+            try:
+                alias = _frontmatter_name(path)
+            except (OSError, UnicodeError):
+                alias = None
+            if alias:
+                namespace, colon, _ = name.rpartition(":")
+                found[path].add(pseudonymize("skill", f"{namespace}{colon}{alias}", salt, 12))
     except OSError:
         known = False
     count = len(found)
@@ -152,7 +180,7 @@ def _claude_plugins(root: Path, settings: dict | None = None) -> tuple[list[tupl
             continue
         for entry in objects(entries):
             path = entry.get("installPath")
-            if isinstance(path, str) and "\0" not in path and Path(path).is_absolute():
+            if isinstance(path, str) and not remote_path(path) and Path(path).is_absolute():
                 roots[Path(path)] = identity.partition("@")[0]
     # The registry identifies installed copies when the cache has several versions.
     if not roots and not active_only:
@@ -190,6 +218,8 @@ def _claude_servers(configs: tuple, projects: set[Path], plugin_servers: set[str
     servers = mapping(settings.get("mcpServers")).keys() | mapping(user_config.get("mcpServers")).keys() | plugin_servers
     registered = mapping(user_config.get("projects"))
     for path in sorted(projects):
+        if remote_path(path):
+            continue
         config = _json(path / ".mcp.json")
         if config is None:
             return None

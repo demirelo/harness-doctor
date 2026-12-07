@@ -30,7 +30,6 @@
 - Kept three CLI commands. Use `doctor --save` for snapshots, `doctor --errors` for error attribution, and leading flags as shorthand for `doctor`.
 - Added TTY-only ANSI terminal styling (`NO_COLOR` and pipe safe) and optional zero-script offline `--html PATH` visual reports for `doctor` and `delta` without creating persistent state.
 - Added user-calibrated thresholds (`--calibrate`, `--set`, `--thresholds`) with `target`/`guardrail` intent, plus offline subscription quota and daily consumption pace tracking with `harness_related`, `mixed`, and `workload_driven` labels.
-
 - Added normalized block reasons from bounded diagnostics. Counted hook denials reported in tool results and excluded normal `wait` and `wait_agent` polling timeouts from tool errors.
 - Added local labels for interactive text and explicit `--reveal` on `doctor` and `sessions`. Added `--redact` to force strict output. Saved snapshots, HTML, and thresholds always use strict redaction.
 - Added median and p90 cold-start context, model and project breakdowns, and direct one-turn verification. Excluded carried-over Claude Code starts. Counted plugin skills and configured versus observed MCP servers.

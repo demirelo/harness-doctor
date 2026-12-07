@@ -19,6 +19,16 @@ def config_root(variable: str, default: str) -> Path:
     return Path(os.environ.get(variable) or default).expanduser()
 
 
+def remote_path(value: object) -> bool:
+    """Flag UNC, device, and network paths so local scans never touch them."""
+    if not isinstance(value, (str, Path)):
+        return True
+    text = str(value)
+    if "\0" in text:
+        return True
+    return text[:2] in ("\\\\", "//", "\\/", "/\\")
+
+
 def parse_timestamp(value: object) -> float | None:
     if isinstance(value, bool):
         return None
@@ -135,7 +145,7 @@ class Adapter:
         return session
 
     def set_project(self, session: Session, project: object) -> None:
-        if isinstance(project, str) and "\0" not in project and Path(project).is_absolute():
+        if isinstance(project, str) and not remote_path(project) and Path(project).is_absolute():
             session.project_path = Path(project)
         elif session.project_path is not None:
             return

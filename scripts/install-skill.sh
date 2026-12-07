@@ -36,7 +36,33 @@ managed() {
     return 1
 }
 
+physical_path() {
+    dir=$(dirname -- "$1")
+    rest=$(basename -- "$1")
+    while [ ! -d "$dir" ]; do
+        rest="$(basename -- "$dir")/$rest"
+        dir=$(dirname -- "$dir")
+    done
+    dir="$(CDPATH= cd -- "$dir" && pwd -P)" || return 1
+    printf '%s/%s\n' "${dir%/}" "$rest"
+}
+
+overlaps_repo() {
+    physical=$(physical_path "$1") || return 0
+    case "$physical" in
+        "$REPO_ROOT"|"$REPO_ROOT"/*) return 0 ;;
+    esac
+    case "$REPO_ROOT" in
+        "$physical"/*) return 0 ;;
+    esac
+    return 1
+}
+
 check_target() {
+    if overlaps_repo "$1"; then
+        printf 'Refusing to replace %s because it overlaps the checkout %s.\n' "$1" "$REPO_ROOT" >&2
+        exit 1
+    fi
     if [ -e "$1" ] || [ -L "$1" ]; then
         if [ "$force" -ne 1 ] && ! managed "$1"; then
             printf 'Refusing to replace unmanaged target %s. Use --force to replace it.\n' "$1" >&2

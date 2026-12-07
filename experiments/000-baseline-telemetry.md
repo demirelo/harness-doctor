@@ -15,7 +15,7 @@ The scan observed 252 main-thread cold starts and 96 subagent cold starts. Main-
 
 Claude Code main-thread cold starts averaged 67,796 tokens against a 45,000-token threshold. The user inventory estimated 1,701 rule tokens, 2,681 Claude skill description tokens, and 3,845 shared skill description tokens. Their combined estimate was 12.1% of the cold-start average. The inventory counted two MCP servers and did not measure the size of their tool schemas. Because measured user-level files explained under 25% of cold-start tokens, the finding proposed inspecting cold-start sources outside user rules (MCP tool schemas, plugins, and project config). Codex averaged 128,571 cache-read tokens per completed call against a 100,000-token threshold.
 
-The same 24-hour window at `fbe4acf` shows the effect of reconciling Codex usage records. Completed tool calls held at 6,023 for Codex and 13,149 overall.
+The same 24-hour window shows the effect of reconciling Codex usage records. Completed tool calls held at 6,023 for Codex and 13,149 overall.
 
 | Metric | Before the fix | After the fix |
 | --- | ---: | ---: |
@@ -57,4 +57,4 @@ Three provider-level exploratory rows moved. Antigravity had zero moved rows.
 | Claude Code | p95 tool latency | 7,838.80 ms | 2,676.15 ms | 6 / 7 |
 | Codex | Median tool latency | 189.50 ms | 132.50 ms | 7 / 7 |
 
-These moves occurred without a planned intervention. They show how workload or operating conditions can move exploratory rows. The deletion trial for the launch demo remains pending.
+These moves occurred without a planned intervention. They show how workload or operating conditions can move exploratory rows.

@@ -289,13 +289,20 @@ def _inventory_text(item: dict, fmt) -> str:
     return f"{count} ({', '.join(details)})" if details else count
 
 
-def _render_findings(findings: list[Finding], fmt) -> str:
+def _render_findings(findings: list[Finding], fmt, health: str = "healthy") -> str:
     if not findings:
+        if health == "no_data":
+            pill, label, text = "pill-bad", "NO_DATA", "No usable data in this window. Follow the recovery step."
+        elif health != "healthy":
+            pill, label, text = ("pill-warn", "PARTIAL COVERAGE",
+                                 "No findings crossed thresholds, but coverage is incomplete. Check coverage gaps.")
+        else:
+            pill, label, text = "pill-good", "HEALTHY", "No findings crossed diagnostic thresholds in this window."
         return (
             '<section class="section"><div class="section-head"><h2>Top findings</h2>'
             '<span>Diagnostic thresholds</span></div>'
-            '<div class="card"><span class="pill pill-good">HEALTHY</span> '
-            '<span>No findings crossed diagnostic thresholds in this window.</span></div></section>'
+            f'<div class="card"><span class="pill {pill}">{label}</span> '
+            f'<span>{_esc(text)}</span></div></section>'
         )
     cards = []
     for finding in findings:
@@ -742,7 +749,7 @@ def render_doctor_html(
         charts,
         table,
         _render_consumption(report, consumption or report.get("consumption_analysis"), fmt),
-        _render_findings(findings, fmt),
+        _render_findings(findings, fmt, health),
         _render_suggestions(report),
         _render_cold_starts(report["cold_start_breakdown"], fmt),
         _render_threads(threads, fmt),

@@ -1,10 +1,7 @@
-# Local telemetry snapshots, private intake notes, and dogfooding artifacts
+# Local snapshots
 .local/
 snapshots/
 *.snapshot.json
-maintainer/
-*business-plan*
-*convergence*
 
 # Python
 __pycache__/

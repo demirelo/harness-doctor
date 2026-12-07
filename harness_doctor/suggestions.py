@@ -21,7 +21,7 @@ PATHS = {
         "rules": "$CLAUDE_CONFIG_DIR/CLAUDE.md or ~/.claude/CLAUDE.md",
         "hooks": "$CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json",
         "mcp": "$CLAUDE_CONFIG_DIR/settings.json or ~/.claude/settings.json, ~/.claude.json, project .mcp.json, or enabled plugins",
-        "skills": "$CLAUDE_CONFIG_DIR/skills, ~/.claude/commands, ~/.agents/skills, or enabledPlugins in settings.json",
+        "skills": "$CLAUDE_CONFIG_DIR/skills, ~/.claude/skills, ~/.claude/commands, ~/.agents/skills, or enabledPlugins in settings.json",
         "threads": "$CLAUDE_CONFIG_DIR/settings.json (modelSettings.<model>.autoCompactWindow) or start a fresh thread",
     },
     "codex": {
@@ -85,7 +85,8 @@ def suggest_cuts(snapshot: dict) -> list[dict]:
             suggestions.append(_item(
                 "unused-skills", provider,
                 " ".join(parts),
-                "Archive unused skill or slash-command directories (mv to an archive folder or Trash, never hard-delete) "
+                "Archive unused skill or slash-command directories in a private folder outside every discovery path, "
+                "with a restore MANIFEST.json (never hard-delete), "
                 "or disable an unused plugin, then compare one fresh main thread.",
                 paths["skills"], "main_cold_start_avg_context_tokens",
             ))
@@ -118,7 +119,7 @@ def suggest_cuts(snapshot: dict) -> list[dict]:
             )
             suggestions.append(_item(
                 "long-thread", provider,
-                f"Largest active transcript is {max_mb:.1f} MB (threshold {LONG_THREAD_MB_AT:.0f} MB).",
+                f"Largest active session transcripts total {max_mb:.1f} MB (threshold {LONG_THREAD_MB_AT:.0f} MB).",
                 "Rotate long-lived coordinator threads onto a fresh handoff and archive completed transcripts."
                 + cap_hint,
                 paths["threads"], "cache_read_per_tool",

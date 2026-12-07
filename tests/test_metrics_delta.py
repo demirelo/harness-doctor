@@ -548,6 +548,30 @@ class DeltaTests(unittest.TestCase):
         self.assertEqual(pace["title"], "High observed quota use")
         self.assertNotIn("omitted", compact)
 
+    def test_set_strips_unknown_baseline_and_window_keys(self):
+        self.codex.mkdir(parents=True)
+        tpath = self.home / "thresholds.json"
+        tpath.write_text(json.dumps({
+            "schema": "harness-doctor.thresholds/1", "mode": "strict",
+            "metric_definitions_version": METRIC_DEFINITIONS_VERSION,
+            "calibrated_window": {"label": "7d", "since_utc": "2026-01-01T00:00:00Z",
+                                  "until_utc": "2026-01-08T00:00:00Z", "duration_hours": 168,
+                                  "prompt_CANARY": "secret prompt", "nested": {"x": 1}},
+            "thresholds": {"global": {}, "by_provider": {}},
+            "baseline": {"overall": {"tokens_per_day": 10, "PRIVATE_CANARY": 5},
+                         "by_provider": {"codex": {"friction_rate": 0.01, "extra_metric": 2}}},
+        }), encoding="utf-8")
+        code, out, err = self.cli("doctor", "--window", "24h", "--providers", "codex", "--thresholds", str(tpath),
+                                  "--set", "codex.cold_start=20000:target", "--json")
+        # The window has no transcripts (exit 3), but --set still saves the profile.
+        self.assertEqual((code, err), (3, ""))
+        saved = json.loads(tpath.read_text(encoding="utf-8"))
+        self.assertEqual(saved["calibrated_window"], {"label": "7d", "since_utc": "2026-01-01T00:00:00Z",
+                                                      "until_utc": "2026-01-08T00:00:00Z", "duration_hours": 168})
+        self.assertEqual(saved["baseline"], {"overall": {"tokens_per_day": 10.0},
+                                             "by_provider": {"codex": {"friction_rate": 0.01}}})
+        self.assertNotIn("CANARY", tpath.read_text(encoding="utf-8"))
+
     def test_calibrate_and_set_override_thresholds_and_detect_harness_vs_workload_burn(self):
         claude_dir = self.home / "claude_cfg"
         claude_dir.mkdir(parents=True)
@@ -785,6 +809,7 @@ class DeltaTests(unittest.TestCase):
 
         raw = compact_json(snap, findings, threads, expanded=True, consumption=consumption)
         self.assertLess(len(raw.encode("utf-8")), 8000)
+        self.assertLess(len(raw.replace("\n", "\r\n").encode("utf-8")), 8000)
         compact = json.loads(raw)
         self.assertEqual(set(compact["consumption"]["by_provider"]), set(providers))
         attr = compact["error_attribution"]
@@ -1047,18 +1072,157 @@ class SuggestionTests(unittest.TestCase):
         self.assertIn("autoCompactWindow", cuts[1]["action"])
         self.assertIn("240.5 MB", cuts[1]["evidence"])
 
+        self.assertIn("~/.claude/skills", cuts[0]["path"])
+        self.assertIn("Largest active session transcripts total 240.5 MB", cuts[1]["evidence"])
+
+        # Only Claude Code attributes skill calls, so static unused-skill counts are known only there.
         week_skills = {
             "coverage_status": "observed",
             "window": {"duration_hours": 168},
-            "by_provider": {"codex": {"transcript_max_session_mb": 215.0}},
-            "cold_start_inventory": {"by_provider": {"codex": {
-                "mcp": {"usage": {"status": "no_calls_observed", "count": 0}},
-                "skills": {"usage": {"status": "no_calls_observed", "count": 12}},
-                "hooks": {"status": "known", "count": 1},
-                "rules": {"lines_over_budget": 0},
-            }}},
+            "by_provider": {"claude-code": {"transcript_max_session_mb": 12.0},
+                            "codex": {"transcript_max_session_mb": 215.0}},
+            "cold_start_inventory": {"by_provider": {
+                "claude-code": {
+                    "mcp": {"usage": {"status": "no_calls_observed", "count": 0}},
+                    "skills": {"usage": {"status": "no_calls_observed", "count": 8}},
+                    "plugin_skills": {"usage": {"status": "no_calls_observed", "count": 4}},
+                    "hooks": {"status": "known", "count": 1},
+                    "rules": {"lines_over_budget": 0},
+                },
+                "codex": {
+                    "mcp": {"usage": {"status": "no_calls_observed", "count": 0}},
+                    "skills": {"usage": {"status": "unknown", "count": None}},
+                    "hooks": {"status": "known", "count": 1},
+                    "rules": {"lines_over_budget": 0},
+                },
+            }},
         }
         week_cuts = suggest_cuts(week_skills)
-        self.assertEqual([item["id"] for item in week_cuts], ["unused-skills", "long-thread"])
+        self.assertEqual([(item["id"], item["provider"]) for item in week_cuts],
+                         [("unused-skills", "claude-code"), ("long-thread", "codex")])
         self.assertIn("12 configured skills", week_cuts[0]["evidence"])
         self.assertNotIn("autoCompactWindow", week_cuts[1]["action"])
+
+    def _skill_inventory(self, root, hooks):
+        claude = root / "claude"
+        skill = claude / "skills" / "folder-name"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("---\nname: 'pretty-name'  # comment\ndescription: d\n---\nbody\n",
+                                        encoding="utf-8")
+        (claude / "settings.json").write_text(json.dumps({"hooks": hooks}), encoding="utf-8")
+        salt = "16-character-minimum"
+        env = patch.dict(os.environ, {"HOME": str(root), "USERPROFILE": str(root), "CLAUDE_CONFIG_DIR": str(claude)})
+        env.start()
+        self.addCleanup(env.stop)
+
+        def scan(invoked):
+            from harness_doctor.models import UsageMetric
+            from harness_doctor.privacy import pseudonymize
+            session = Session("sess_a", "proj_a", first_seen_ts=START)
+            session.usage.append(UsageMetric(START, pseudonymize("skill", invoked, salt, 12)))
+            data = CollectedData({("claude-code", "sess_a"): session},
+                                 {"claude-code": Coverage(["/logs/a.jsonl"], files_scanned=1, status="observed")})
+            return cold_start_inventory(["claude-code"], 100, data, salt)["by_provider"]["claude-code"]
+        return scan
+
+    def test_frontmatter_name_counts_as_a_skill_call(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        scan = self._skill_inventory(Path(temp.name), {})
+        for invoked in ("pretty-name", "folder-name"):
+            with self.subTest(invoked=invoked):
+                self.assertEqual(scan(invoked)["skills"]["usage"], {"status": "no_calls_observed", "count": 0})
+        self.assertEqual(scan("other-skill")["skills"]["usage"], {"status": "no_calls_observed", "count": 1})
+
+    def test_prompt_type_hooks_do_not_count_toward_the_dispatcher(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        prompt = {"type": "prompt", "prompt": "Check the result."}
+        command = {"type": "command", "command": "true"}
+        hooks = {"Stop": [{"hooks": [prompt, prompt, prompt]}],
+                 "PreToolUse": [{"matcher": "Bash", "hooks": [command, prompt, {"command": "true"}]}]}
+        inventory = self._skill_inventory(Path(temp.name), hooks)("folder-name")
+        self.assertEqual(inventory["hooks"], {"status": "known", "count": 2})
+        report = {"coverage_status": "observed", "window": {"duration_hours": 168},
+                  "cold_start_inventory": {"by_provider": {"claude-code": inventory}}}
+        self.assertNotIn("hook-dispatcher", [item["id"] for item in suggest_cuts(report)])
+
+    def test_avg_context_lever_names_claude_settings_only_for_claude_code(self):
+        for provider in ("claude-code", "codex", "antigravity"):
+            with self.subTest(provider=provider):
+                report = snapshot(START, days=7, context=400_000, provider=provider)
+                report["cold_start_inventory"] = {"by_provider": {}}
+                finding = next(item for item in diagnose_snapshot(report) if item.id == "avg-context")
+                text = json.dumps(finding.as_dict())
+                if provider == "claude-code":
+                    self.assertIn("autoCompactWindow", text)
+                    self.assertIn("settings.json", finding.levers[0].target_config_logical_path)
+                else:
+                    self.assertNotIn("autoCompactWindow", text)
+                    self.assertNotIn("settings.json", text)
+                    self.assertNotIn("Claude", text)
+
+    def test_budget_pressure_trims_suggestions_one_at_a_time(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        env = patch.dict(os.environ, {
+            "HOME": home.name, "USERPROFILE": home.name, "CODEX_HOME": home.name,
+            "CLAUDE_CONFIG_DIR": home.name, "HARNESS_DOCTOR_HOME": home.name,
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        report = snapshot(START, days=7)
+        report["recovery"] = ""
+        report["window"]["duration_hours"] = 168
+        provider = {
+            "mcp": {"status": "known", "count": 2, "usage": {"status": "no_calls_observed", "count": 2},
+                    "observed_in_window": {"status": "known", "count": 0}},
+            "hooks": {"status": "known", "count": 4},
+            "rules": {"status": "known", "count": 1, "lines": 109, "tokens_estimate": 1, "lines_over_budget": 9},
+            "skills": {"status": "known", "count": 0},
+        }
+        report["cold_start_inventory"] = {"scope": "user-level only", "shared_skills": {}, "by_provider": {"codex": provider}}
+        seen = {}
+        for pad in range(0, 9_000, 25):
+            provider["review_note"] = "n" * pad
+            try:
+                body = json.loads(compact_json(report, [], []))
+            except ValueError:
+                break
+            ids = tuple(item["id"] for item in body.get("suggestions", []))
+            safety = all("safety" in item for item in body.get("suggestions", []))
+            seen.setdefault((ids, safety), body.get("omitted", []))
+        full = ("unused-mcp", "hook-dispatcher", "rules-index")
+        self.assertIn((full, True), seen)
+        self.assertIn((full, False), seen)
+        self.assertIn(("unused-mcp", "hook-dispatcher"), [ids for ids, _ in seen])
+        self.assertIn(("unused-mcp",), [ids for ids, _ in seen])
+        self.assertIn(((), True), seen)
+        self.assertIn("suggestions.safety", seen[full, False])
+        self.assertNotIn("suggestions", seen[full, False])
+        self.assertIn("suggestions", seen[("unused-mcp",), False])
+
+
+class HtmlHealthTests(unittest.TestCase):
+    def test_empty_findings_pill_follows_coverage(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        env = patch.dict(os.environ, {"HOME": home.name, "USERPROFILE": home.name, "CODEX_HOME": home.name,
+                                      "CLAUDE_CONFIG_DIR": home.name, "HARNESS_DOCTOR_HOME": home.name})
+        env.start()
+        self.addCleanup(env.stop)
+        cases = (("observed", "", "HEALTHY"), ("partial_coverage", "", "PARTIAL COVERAGE"),
+                 ("no_sources", "Check the logical roots.", "NO_DATA"))
+        for status, recovery, label in cases:
+            with self.subTest(status=status):
+                report = snapshot(START, days=1)
+                report["coverage_status"] = status
+                report["recovery"] = recovery
+                report["cold_start_inventory"] = {"scope": "user-level only", "shared_skills": {}, "by_provider": {}}
+                html = render_doctor_html(report, [], [])
+                section = html[html.index("<h2>Top findings</h2>"):]
+                section = section[:section.index("</section>")]
+                self.assertIn(f">{label}</span>", section)
+                if label != "HEALTHY":
+                    self.assertNotIn("HEALTHY", section)
+                    self.assertNotIn("pill-good", section)
