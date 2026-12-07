@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Added `unused-skills` (10+ uncalled skills over a seven-day window, or 50+ observed skills on turn 1 across skills, legacy `~/.claude/commands/`, `~/.agents/skills/`, and `enabledPlugins`) and `long-thread` (active transcripts at or above 200 MB, noting `modelSettings.<model>.autoCompactWindow` on Claude Code) to `suggestions[]`.
+- Expanded shell-block and `avg-context` finding levers, `SKILL.md`, `primitives/README.md`, and `README.md` with CLI helper isolation flags (`--no-session-persistence`, explicit read-only `--tools`, `--strict-mcp-config`, `--setting-sources ""`), `autoCompactWindow`, reversible skill archival, and a single copy-pasteable setup audit prompt.
+
 ## 0.2.0 · 2026-12-04
 
 - Reconciled delayed Codex usage records with cumulative checkpoints and turn order. Preserved the primary timestamp for paired records.

@@ -59,6 +59,24 @@ On Windows, run `python scripts/harness-doctor`. Use `python3 -B -m harness_doct
 
 Once installed, ask your agent to **run `harness-doctor`** (defined in [`SKILL.md`](SKILL.md)).
 
+### One-prompt setup audit
+
+Prefer a single copy-pasteable prompt you can drop into Claude Code, Codex, or Antigravity (works with `harness-doctor` installed, or falls back to direct local transcript/config inspection):
+
+```text
+Audit my local coding-agent setup (Claude Code, Codex, Gemini/Antigravity, or whichever harnesses exist on this machine) for context bloat, cold-start overhead, tool friction, hook latency, and disk waste — strictly read-only first. Do NOT edit, disable, or delete anything until I approve your ranked plan.
+
+1. Measure before touching anything:
+   - If `harness-doctor` is installed, run `harness-doctor doctor --window 7d --json --full --errors` (and `harness-doctor sessions --sort context_share`).
+   - Otherwise, inspect the last 7–30 days of local transcripts and user/project config files.
+2. Report baseline numbers across:
+   - Context & runaway threads (avg/p95 context, threads >= 200 MB, Claude `modelSettings.<model>.autoCompactWindow` and `advisorModel`).
+   - Cold-start bloat (configured vs called MCP servers, skills, `enabledPlugins`, legacy `~/.claude/commands/`, and `~/.agents/skills/`).
+   - Rules files (`CLAUDE.md` / `AGENTS.md` / `GEMINI.md` over 100 lines), hooks (count, unhooked `Read`, slow `statusLine`/`Stop` hooks), and automated CLI scripts (`claude -p` / `codex exec` missing `--no-session-persistence`, minimal `--tools`, `--strict-mcp-config`, `--setting-sources ""`).
+   - Tool friction, hook denials, and stale worktrees/fixtures/transcripts.
+3. Output a ranked, 100% reversible plan (backups + `mv` to an archive folder or Trash, never `rm -rf`) with per-turn/per-tool verification metrics — and wait for my approval.
+```
+
 ## Read your report
 
 | Command | Use |
@@ -111,7 +129,7 @@ Claude Code’s cold-start breakdown and inventory show the observed median skil
 
 Static skill token estimates divide each frontmatter description length by four. The inventory shows the average description cost per skill and omits no-call skill counts for windows under seven days unless measured descriptions exceed 10% of the provider's main cold-start median. Antigravity uses `~/.gemini/config/hooks.json` and `~/.gemini/antigravity/mcp_config.json`, with `~/.gemini/settings.json` as a fallback for missing or empty files.
 
-A seven-day scan can suggest reversible cuts when a configured MCP server has no attributed calls (`unused-mcp`), when 10 or more skills have no attributed calls or observed turn-1 startup loads 50+ skills (`unused-skills`), when four or more hook commands are configured (`hook-dispatcher`), when a rules file exceeds its line budget (`rules-index`), or when an active transcript reaches 200 MB (`long-thread`). Shorter windows never treat quiet MCP servers or static skills as unused. The report does not edit those settings. [Candidate Methods](primitives/README.md)
+A seven-day scan can suggest reversible cuts when a configured MCP server has no attributed calls (`unused-mcp`), when 10 or more skills have no attributed calls or observed turn-1 startup loads 50+ skills across `~/.claude/skills`, `~/.claude/commands`, `~/.agents/skills`, or `enabledPlugins` (`unused-skills`), when four or more hook commands are configured (`hook-dispatcher`), when a rules file exceeds its line budget (`rules-index`), or when an active transcript reaches 200 MB (`long-thread`, also noting `modelSettings.<model>.autoCompactWindow` on Claude Code). Shorter windows never treat quiet MCP servers or static skills as unused (though observed turn-1 listings of 50+ skills still surface). Findings for shell blocks and large average context also highlight isolating automated CLI helpers (`--no-session-persistence`, explicit read-only `--tools`, `--strict-mcp-config`, `--setting-sources ""`) and capping auto-compaction. The report does not edit any settings. [Candidate Methods](primitives/README.md)
 
 ## Compare windows
 
