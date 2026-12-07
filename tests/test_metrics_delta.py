@@ -19,7 +19,7 @@ from harness_doctor.adapters.codex import CodexAdapter
 from harness_doctor.delta import compute_delta, load_snapshot
 from harness_doctor.findings import Finding, Lever, Verify, compact_json, diagnose_snapshot, top_threads
 from harness_doctor.report_html import render_doctor_html
-from harness_doctor.suggestions import suggest_cuts
+from harness_doctor.suggestions import PATHS, suggest_cuts
 from harness_doctor.inventory import cold_start_inventory
 from harness_doctor.metrics import _context_default, build_snapshot
 from harness_doctor.models import CollectedData, Coverage, HookMetric, Session, ToolMetric, TurnMetric
@@ -813,6 +813,7 @@ class DeltaTests(unittest.TestCase):
         compact = json.loads(raw)
         self.assertEqual(set(compact["consumption"]["by_provider"]), set(providers))
         attr = compact["error_attribution"]
+        self.assertEqual((attr["stop_hook_runs"], attr["stop_hook_denials"]), (0, 0))
         self.assertTrue(attr["by_tool"])
         self.assertTrue(attr["top_error_sessions"])
         self.assertTrue({"calibration_notes", "local_sessions"} <= set(compact["omitted"]))
@@ -900,6 +901,41 @@ class SuggestionTests(unittest.TestCase):
         self.assertNotIn("http", json.dumps(week))
         quiet = suggest_cuts(self.scan(hours=168, unused=0, hooks=3, over=0))
         self.assertEqual(quiet, [])
+
+    def stop_scan(self, *, hours, stop_blocks, pre_tool_denials=0, runs=120, duration=None):
+        session = Session("stop", "proj", hooks=[
+            HookMetric(START + n, "SubagentStop" if n % 2 else "Stop", "Stop", duration, n < stop_blocks)
+            for n in range(runs)
+        ] + [HookMetric(START + runs + n, "PreToolUse", "PreToolUse", 3, True) for n in range(pre_tool_denials)])
+        data = CollectedData({("claude-code", "stop"): session}, {"claude-code": Coverage(["/x"], status="observed")})
+        report = build_snapshot(data, f"{hours}h", START, START + hours * 3600, ["claude-code"])
+        report["cold_start_inventory"] = {"by_provider": {"claude-code": {"hooks": {"status": "known", "count": 1}}}}
+        return report
+
+    def test_quiet_stop_hook_counts_only_stop_blocks(self):
+        report = self.stop_scan(hours=168, stop_blocks=0, pre_tool_denials=5)
+        row = report["by_provider"]["claude-code"]
+        self.assertEqual((row["stop_hook_runs"], row["stop_hook_denials"], row["hook_denials"]), (120, 0, 5))
+        self.assertEqual(row["stop_hook_duration_ms_sum"], 0.0)
+        cuts = suggest_cuts(report)
+        self.assertEqual([item["id"] for item in cuts], ["quiet-stop-hook"])
+        self.assertEqual(cuts[0]["evidence"], "120 Stop hook runs had 0 blocking decisions in this window.")
+        self.assertEqual((cuts[0]["metric"], cuts[0]["path"]), ("hook_latency_p50_ms", PATHS["claude-code"]["hooks"]))
+        self.assertIn("injects context or logs output", cuts[0]["action"])
+        self.assertNotIn("unused", cuts[0]["action"])
+
+    def test_quiet_stop_hook_needs_zero_blocks_a_week_and_current_fields(self):
+        self.assertEqual(suggest_cuts(self.stop_scan(hours=168, stop_blocks=1)), [])
+        self.assertEqual(suggest_cuts(self.stop_scan(hours=24, stop_blocks=0, runs=200)), [])
+        self.assertEqual(suggest_cuts(self.stop_scan(hours=168, stop_blocks=0, runs=99)), [])
+        legacy = self.stop_scan(hours=168, stop_blocks=0)
+        del legacy["by_provider"]["claude-code"]["stop_hook_denials"]
+        self.assertEqual(suggest_cuts(legacy), [])
+
+    def test_quiet_stop_hook_reports_total_duration_in_seconds(self):
+        cuts = suggest_cuts(self.stop_scan(hours=168, stop_blocks=0, runs=1_200, duration=12.5))
+        self.assertEqual(cuts[0]["evidence"],
+                         "1,200 Stop hook runs had 0 blocking decisions in this window (15.0s total recorded duration).")
 
     def test_compact_json_and_html_include_the_same_cuts(self):
         home = tempfile.TemporaryDirectory()

@@ -150,6 +150,8 @@ class Sample:
         hook_runs = len(self.hooks) + self.inferred_hook_denials
         hook_denials = sum(hook.denied for hook in self.hooks) + self.inferred_hook_denials
         hook_observations = hook_runs if self.hooks else completed
+        stop_hooks = [hook for hook in self.hooks if hook.hook_event in ("Stop", "SubagentStop")]
+        stop_durations = [hook.duration_ms for hook in stop_hooks if hook.duration_ms is not None]
         read = sum(turn.cache_read_tokens for turn in self.turns)
         write = sum(turn.cache_write_tokens for turn in self.turns)
         incoming = sum(turn.input_tokens for turn in self.turns)
@@ -168,7 +170,9 @@ class Sample:
             "work_external_errors": tool_errors - friction - agent_or_env,
             "api_errors": self.api_errors,
             "inner_nonzero_process_exits": sum(tool.inner_nonzero_exits for tool in self.tools),
-            "stop_hook_runs": sum(hook.hook_event in ("Stop", "SubagentStop") for hook in self.hooks),
+            "stop_hook_runs": len(stop_hooks),
+            "stop_hook_denials": sum(hook.denied for hook in stop_hooks),
+            "stop_hook_duration_ms_sum": round(float(sum(stop_durations)), 1),
             "tool_error_rate": ratio(tool_errors, completed),
             "friction_rate": ratio(friction, completed),
             "agent_or_env_rate": ratio(agent_or_env, completed),

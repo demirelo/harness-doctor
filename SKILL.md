@@ -24,9 +24,11 @@ with the same arguments.
 - Read `suggestions[]` when it is present. Each item is one reversible cut
   from this scan: an MCP server with no attributed calls, unused or oversized
   startup skill/command sets (`unused-skills`), four or more hook commands
-  (`hook-dispatcher`), a rules file over its line budget (`rules-index`), or an
+  (`hook-dispatcher`), 100 or more Stop/SubagentStop hook runs with zero blocks
+  over seven days (`quiet-stop-hook`; such a hook can still inject context or
+  log output), a rules file over its line budget (`rules-index`), or an
   oversized long-lived thread (`long-thread`, >=200 MB). Windows shorter than
-  seven days suppress unused-MCP and static unused-skill cuts (though observed
+  seven days suppress unused-MCP, quiet-Stop-hook, and static unused-skill cuts (though observed
   startup listings >=50 skills still surface). Apply none until the user
   agrees. Plain `doctor` prints every suggestion. Compact `--json` trims the
   repeated `safety` text first (`suggestions.safety` in `omitted`), then drops

@@ -657,6 +657,7 @@ class TestWindowAccounting(unittest.TestCase):
         report = build_snapshot(data, "105s", self.start - 5, self.end, ["claude-code"])
         row = report["overall"]
         self.assertEqual((row["stop_hook_runs"], row["hook_runs"], row["hook_denials"]), (4, 5, 3))
+        self.assertEqual((row["stop_hook_denials"], row["stop_hook_duration_ms_sum"]), (2, 45.0))
         self.assertEqual((row["hook_latency_samples"], row["hook_latency_p50_ms"]), (2, 22.5))
         self.assertAlmostEqual(row["hook_denial_rate"], .6)
         self.assertNotIn("hidden-hook-command", repr(data.hooks))
@@ -783,6 +784,7 @@ class TestWindowAccounting(unittest.TestCase):
         crep = build_snapshot(cdata, "100s", self.start, self.end, ["claude-code"])
         self.assertEqual((crep["overall"]["stop_hook_runs"], crep["overall"]["hook_runs"], crep["overall"]["hook_denials"]),
                          (3, 3, 1))
+        self.assertEqual((crep["overall"]["stop_hook_denials"], crep["overall"]["stop_hook_duration_ms_sum"]), (1, 45.0))
         self.assertEqual((crep["overall"]["friction_errors"], crep["overall"]["tool_errors"]), (4, 4))
         self.assertEqual(crep["cold_start_breakdown"]["claude-code"]["observed_startup"]["p50_prompt_tool_definitions"], 3)
 

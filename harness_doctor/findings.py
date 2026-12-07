@@ -540,7 +540,8 @@ def compact_json(
             "wrappers_with_nonzero_process_exits": errors["wrappers_with_nonzero_process_exits"],
             **({key: (round(val, 6) if isinstance(val := snapshot["by_provider"]["claude-code"][key], float) else val)
                 for key in ("hook_runs", "hook_denials", "hook_denial_observations", "hook_denial_rate",
-                            "hook_denial_basis", "stop_hook_runs")}
+                            "hook_denial_basis", "stop_hook_runs", "stop_hook_denials")
+                if key in snapshot["by_provider"]["claude-code"]}
                if "claude-code" in snapshot["by_provider"] else {}),
             "by_tool": errors["by_tool"].copy(), "other_tool_errors": 0,
             "top_error_sessions": [

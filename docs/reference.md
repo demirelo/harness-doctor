@@ -6,6 +6,8 @@ Detailed contract for terminal/JSON/HTML output, calibration thresholds, transcr
 
 `doctor --json` prints a `harness-doctor.diagnosis/1` object with health, coverage, window bounds, provider summaries, inventory, and up to three findings and threads. Output stays below 8,000 UTF-8 bytes including the newline and uses ASCII escapes for Windows terminals. When the budget trims evidence, `omitted` lists the affected sections or fields. A listed field can still have partial data. Use `--full` for complete detail.
 
+Claude Code provider rows count `stop_hook_runs`, `stop_hook_denials` (Stop/SubagentStop blocks only, never PreToolUse denials), and `stop_hook_duration_ms_sum`. These additive fields keep metric definitions version `4`; snapshots without `stop_hook_denials` never trigger `quiet-stop-hook`.
+
 Use `--errors --json` to include tool failure categories, normalized block reasons, top tools, top error threads, and inner Codex exits. Expanded output gives these breakdowns and provider consumption summaries priority over calibration notes, coverage detail, and top threads. Findings give an observed value, threshold, denominator, reversible lever, and verification command. Levers that disable configuration include a safety check.
 
 `doctor` and `sessions` show local project names and transcript paths in interactive text mode when available. The doctor inventory also shows local MCP server and skill names. Piped text and JSON default to strict redaction. Use `--reveal` to show these labels explicitly or `--redact` to hide them in a terminal. `--save`, `--html`, and thresholds files always use strict redaction.

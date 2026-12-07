@@ -2,7 +2,7 @@
 
 The cues come from a measured guardrail audit: unused MCP servers, large unused
 skill or command sets, many hook commands, rules files over a line budget, and
-oversized long-lived threads. A suggestion names a candidate for this window.
+oversized long-lived threads, and Stop hooks that never blocked over a week. A suggestion names a candidate for this window.
 It does not change configuration. Measure latency, context size, or token use
 after a change.
 """
@@ -15,6 +15,8 @@ UNUSED_SKILL_CUT_AT = 10
 OBSERVED_SKILL_CUT_AT = 50
 HOOK_DISPATCH_AT = 4
 LONG_THREAD_MB_AT = 200.0
+MIN_STOP_HOOK_WINDOW_HOURS = 168
+QUIET_STOP_HOOK_RUNS_AT = 100
 SAFETY = "Check ownership, references, and rollback before disabling anything. Change one setting and keep a backup."
 PATHS = {
     "claude-code": {
@@ -99,6 +101,22 @@ def suggest_cuts(snapshot: dict) -> list[dict]:
                 "Verify that Read is unhooked before a p50 comparison. "
                 "Measure the same hooked tool before and after. "
                 "The aggregate hook p50 describes all hook commands together.",
+                paths["hooks"], "hook_latency_p50_ms",
+            ))
+        stop_row = by_provider.get(provider) or {}
+        stop_runs = stop_row.get("stop_hook_runs")
+        stop_denials = stop_row.get("stop_hook_denials")
+        if (hours >= MIN_STOP_HOOK_WINDOW_HOURS and isinstance(stop_runs, int)
+                and stop_runs >= QUIET_STOP_HOOK_RUNS_AT and isinstance(stop_denials, int) and stop_denials == 0):
+            dur_ms = stop_row.get("stop_hook_duration_ms_sum")
+            duration = (f" ({dur_ms / 1000:.1f}s total recorded duration)."
+                        if isinstance(dur_ms, (int, float)) and dur_ms > 0 else ".")
+            suggestions.append(_item(
+                "quiet-stop-hook", provider,
+                f"{stop_runs:,} Stop hook runs had 0 blocking decisions in this window" + duration,
+                "Review Stop and SubagentStop hooks in settings.json and project .claude/settings.local.json. "
+                "Check whether any hook injects context or logs output you rely on; if not, back up settings "
+                "and disable it, then measure hook latency.",
                 paths["hooks"], "hook_latency_p50_ms",
             ))
         over = (inv.get("rules") or {}).get("lines_over_budget")

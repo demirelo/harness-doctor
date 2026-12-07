@@ -406,7 +406,8 @@ def _doctor_text(
             print(f"  Claude Code hook denials {claude['hook_denials']:,} / "
                   f"{claude['hook_denial_observations']:,} observations "
                   f"({_format(claude['hook_denial_rate'], 'hook_denial_rate')})"
-                  f" · {claude['stop_hook_runs']:,} Stop hook runs")
+                  f" · {claude['stop_hook_runs']:,} Stop hook runs"
+                  + (f" ({claude['stop_hook_denials']:,} blocks)" if "stop_hook_denials" in claude else ""))
         for key, title in (("by_category", "Tool errors by category"), ("friction_by_category", "Friction by category"),
                            ("top_block_reasons", "Top block reasons"), ("by_tool", "Tool errors by tool")):
             pairs = ", ".join(f"{name} ({count})" for name, count in attribution[key].items()) or "none"

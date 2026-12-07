@@ -541,7 +541,8 @@ def _render_errors(report: dict, fmt) -> str:
     if (claude := report["by_provider"].get("claude-code")) and claude["hook_runs"]:
         hook_details = (f"Claude Code hook denials {claude['hook_denials']:,} / {claude['hook_denial_observations']:,}"
                         f" ({fmt(claude['hook_denial_rate'], 'hook_denial_rate')})"
-                        f" · {claude['stop_hook_runs']:,} Stop hook runs")
+                        f" · {claude['stop_hook_runs']:,} Stop hook runs"
+                        + (f" ({claude['stop_hook_denials']:,} blocks)" if "stop_hook_denials" in claude else ""))
         details += f'<p class="muted" style="font-size:12px;margin:0 0 8px">{_esc(hook_details)}</p>'
     exits = attribution["inner_nonzero_by_wrapper"]
     receipt_bars = _render_error_bars("Inner nonzero exits by wrapper", exits, "var(--accent)") if exits else ""
