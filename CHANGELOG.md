@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.2.1 · 2026-12-07
+
+- Prevented `scripts/install-skill.sh` (even with `--force`) from replacing any target overlapping the repository checkout.
+- Rejected Windows UNC and device paths before reading project `.mcp.json` or plugin install directories.
+- Scoped Claude-specific `autoCompactWindow` and CLI helper isolation levers strictly to `claude-code` (with `codex exec --ephemeral` guidance for `codex`).
+- Gradually trimmed compact JSON `suggestions` (dropping repeated `safety` text first, then trimming one suggestion at a time) and reserved Windows CRLF bytes under the 8,000-byte budget.
+- Matched Claude skill frontmatter `name:` alongside directory names, counted command-type hooks only toward `hook-dispatcher`, and fixed HTML findings pills to show `NO_DATA` or `PARTIAL COVERAGE` instead of `HEALTHY` when coverage has gaps.
+- Allow-listed saved baseline and calibrated-window keys in `thresholds.py` under `mode: strict`.
+- Trimmed `README.md` with technical details in `docs/reference.md`, fixed `sessions --sort` keys (`max_context`, `cache`), hardened the one-prompt setup audit, and updated `assets/banner-doctor.svg` and `scripts/release.sh`.
+
 ## 0.2.0 · 2026-12-07
 
 - Reconciled delayed Codex usage records with cumulative checkpoints and turn order. Preserved the primary timestamp for paired records.

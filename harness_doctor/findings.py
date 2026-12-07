@@ -171,12 +171,19 @@ def _provider_errors(sessions: list[dict]) -> tuple[list[dict], dict[str, int]]:
     return culprits, dict(sorted(reasons.items(), key=lambda pair: (-pair[1], pair[0]))[:3])
 
 
-def _block_lever(reasons: dict, paths: dict) -> Lever:
+def _block_lever(reasons: dict, paths: dict, provider: str = "") -> Lever:
     reason = next(iter(reasons), None)
     if reason in ("bash_var_uncheckable", "bash_cd_before_vcs", "blocked_guard", "shell_syntax_block"):
-        return Lever("Review shell invocation rules or isolate automated CLI helpers", True, paths["hooks"],
-                     ["Check the shell guard for the reported reason. Test a direct command or set the working directory separately.",
-                      "If a scripted CLI helper triggers shell blocks, isolate it with --no-session-persistence, explicit read-only --tools, --strict-mcp-config, and --setting-sources \"\"."])
+        steps = ["Check the shell guard for the reported reason. Test a direct command or set the working directory separately."]
+        if provider == "claude-code":
+            steps.append(
+                "If a scripted CLI helper triggers shell blocks, review its required tools and settings before isolating it "
+                "with --no-session-persistence, explicit read-only --tools, --strict-mcp-config, and --setting-sources \"\"."
+            )
+            return Lever("Review shell invocation rules or isolate automated CLI helpers", True, paths["hooks"], steps)
+        if provider == "codex":
+            steps.append("For non-interactive scripted helpers that do not need resume, consider codex exec --ephemeral.")
+        return Lever("Review shell invocation rules", True, paths["hooks"], steps)
     if reason in ("approval_required", "auto_mode_denial", "permission_denied", "pretooluse_hook_block"):
         return Lever("Review the recorded hook or permission decision", True, paths["hooks"],
                      ["Check which rule applied. Request approval when required."])
@@ -203,7 +210,7 @@ def _checks(row: dict, sessions: list[dict], paths: dict, inventory: dict, share
     yield _cold_start(row, paths, inventory, shared, breakdown)
     yield ("tool-errors", "Harness friction", row["friction_rate"], "rate", completed,
            error_culprits + [{"block_reason": reason, "count": count} for reason, count in reasons.items()],
-           _block_lever(reasons, paths), "friction_rate", "Counts harness errors per completed tool call.")
+           _block_lever(reasons, paths, provider), "friction_rate", "Counts harness errors per completed tool call.")
     yield ("agent-env", "Agent or environment tool failures", row.get("agent_or_env_rate"), "rate", completed,
            [{"agent_or_env_errors": row.get("agent_or_env_errors", 0)}],
            Lever("Inspect timeout and missing-path failures", True, paths["rules"],
