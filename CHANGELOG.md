@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added `repeats` for Claude Code and Codex. It ranks repeated commands and scripts within each project and can show local references to paired calls and results. It uses existing logs and writes no state.
+
 ## 0.2.2 · 2026-12-07
 
 - Added `stop_hook_denials` and `stop_hook_duration_ms_sum` to provider summaries. Stop blocks are counted apart from PreToolUse denials. Metric definitions stay at version `4`.
