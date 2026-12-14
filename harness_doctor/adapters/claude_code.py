@@ -121,6 +121,7 @@ class ClaudeCodeAdapter(Adapter):
             main.kind = "subagent"
         main_identity = False
         sessions = {"": main}
+        action_cwds = {}
         turns = {}
         calls = {}
         completed = set()
@@ -144,6 +145,8 @@ class ClaudeCodeAdapter(Adapter):
             if not file_agent and not main_identity and record.get("sessionId"):
                 main.session_hash = self.thread_label(record["sessionId"])
                 main_identity = True
+            if self.action_reader and "cwd" in record:
+                action_cwds[group] = record["cwd"]
             if record.get("cwd"):
                 self.set_project(session, record["cwd"])
 
@@ -184,11 +187,15 @@ class ClaudeCodeAdapter(Adapter):
                         turn.tool_call_count += 1
                         call = PendingCall(ts, self.call_label(block.get("name")))
                         calls[call_id] = session, call
-                        self.see_call(window, session, call, mapping(block.get("input")).get("skill"))
                     elif call_id in calls and calls[call_id][1].timestamp is None and ts is not None:
                         call = calls[call_id][1]
                         call.timestamp = ts
-                        self.see_call(window, session, call, mapping(block.get("input")).get("skill"))
+                    else:
+                        continue
+                    if self.action_reader and block.get("id") and window.contains(ts):
+                        call.action = self.action_reader.capture(
+                            path, self.line_number, call_id, action_cwds.get(group), call.name, block.get("input"))
+                    self.see_call(window, session, call, mapping(block.get("input")).get("skill"))
             elif kind == "user":
                 for block in objects(msg.get("content")):
                     if block.get("type") != "tool_result":
@@ -203,7 +210,8 @@ class ClaudeCodeAdapter(Adapter):
                     category = tool_outcome(block, message, call.name)
                     hook_call_id = (pseudonymize("call", call_id, self.salt, 24)
                                     if call_id and category == "hook_denial" else "")
-                    window.complete(owner, call, ts, category, message, hook_call_id=hook_call_id)
+                    window.complete(owner, call, ts, category, message, hook_call_id=hook_call_id,
+                                    result_line=self.line_number)
             elif ts is not None:
                 if kind == "system" and subtype == "stop_hook_summary":
                     raw_id = _id(record.get("toolUseID")) or _id(record.get("uuid"))

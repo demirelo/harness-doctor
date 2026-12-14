@@ -160,6 +160,7 @@ class CodexAdapter(Adapter):
         previous = None
         scope = 0
         context_turn = ""
+        action_cwd = None
 
         for rec, ts in records:
             if ts is not None:
@@ -167,6 +168,8 @@ class CodexAdapter(Adapter):
             kind = rec.get("type")
             payload = mapping(rec.get("payload"))
             subtype = payload.get("type")
+            if self.action_reader and kind in ("session_meta", "turn_context") and "cwd" in payload:
+                action_cwd = payload["cwd"]
             if kind == "session_meta":
                 session.session_hash = self.thread_label(payload.get("id") or path.stem)
                 self.set_project(session, payload.get("cwd") or "unknown")
@@ -203,6 +206,13 @@ class CodexAdapter(Adapter):
                         tool_count += 1
                         self._see_call(window, session, call, payload)
                     elif call_id not in calls and call_id not in completed:
+                        if self.action_reader and window.contains(ts) and not name.startswith("mcp_srv_"):
+                            custom = subtype == "custom_tool_call"
+                            primary, fallback = ("input", "arguments") if custom else ("arguments", "input")
+                            if custom or name != "exec":
+                                call.action = self.action_reader.capture(
+                                    path, self.line_number, call_id, action_cwd, payload.get("name"),
+                                    payload.get(primary) or payload.get(fallback))
                         calls[call_id] = call
                         tool_count += 1
                         self._see_call(window, session, call, payload)
@@ -217,7 +227,8 @@ class CodexAdapter(Adapter):
                     inner_exits, diagnostic = receipts if receipts is not None else (0, output)
                     message = extract_text_snippet(diagnostic)
                     category = tool_outcome(diagnostic, message, call.name)
-                    window.complete(session, call, ts, category, message, inner_nonzero_exits=inner_exits)
+                    window.complete(session, call, ts, category, message, inner_nonzero_exits=inner_exits,
+                                    result_line=self.line_number)
 
             primary = kind == "token_usage_record"
             fallback = kind == "event_msg" and subtype == "token_count"

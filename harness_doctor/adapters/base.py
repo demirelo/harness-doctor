@@ -112,19 +112,23 @@ class Window:
 
     def complete(
         self, session: Session, call: PendingCall, timestamp: float | None, category: str | None,
-        diagnostic: str = "", *, inner_nonzero_exits: int = 0, hook_call_id: str = "",
+        diagnostic: str = "", *, inner_nonzero_exits: int = 0, hook_call_id: str = "", result_line: int = 0,
     ) -> None:
         if self.contains(timestamp):
             elapsed = (timestamp - call.timestamp) * 1000 if call.timestamp is not None else -1
             duration = round(elapsed, 2) if 0 <= elapsed <= 900_000 else None
+            if call.action is not None:
+                call.action.result_line = result_line
             session.tools.append(ToolMetric(timestamp, call.name, duration, category, call.timestamp,
                                             block_reason(diagnostic, category), inner_nonzero_exits,
-                                            call.process_wrapper, hook_call_id))
+                                            call.process_wrapper, hook_call_id, call.action))
         elif timestamp is None or timestamp >= self.until:
             self.pending(session, call)
 
 
 class Adapter:
+    action_reader = None
+    line_number = 0
     name: str
     pattern = "*.jsonl"
     default_roots: tuple[tuple[str, Path], ...]
@@ -189,7 +193,9 @@ class Adapter:
             def on_error(_error: OSError) -> None:
                 coverage.unreadable_files += 1
 
-            for directory, _, files in os.walk(root, onerror=on_error):
+            for directory, subdirs, files in os.walk(root, onerror=on_error):
+                if self.action_reader:
+                    subdirs.sort()
                 for filename in sorted(files):
                     if self.pattern == "*.jsonl" and not filename.endswith(".jsonl"):
                         continue
@@ -284,7 +290,7 @@ class Adapter:
         data.coverage[self.name] = coverage
 
     def records(self, stream, coverage: Coverage):
-        for line in stream:
+        for self.line_number, line in enumerate(stream, 1):
             if not line.strip():
                 continue
             try:

@@ -444,6 +444,16 @@ def _consumption_summary(summary: dict, quota: dict | None, active: list[tuple[d
     }
 
 
+def scan_coverage(data: CollectedData, providers: list[str]) -> tuple[dict, str]:
+    coverage = {provider: asdict(data.coverage[provider]) for provider in providers}
+    statuses = {value["status"] for value in coverage.values()}
+    if statuses & {"observed", "partial_coverage"}:
+        status = "observed" if statuses == {"observed"} else "partial_coverage"
+    else:
+        status = next(value for value in ("parse_failure", "empty_window", "no_sources") if value in statuses)
+    return coverage, status
+
+
 def build_snapshot(data: CollectedData, window_label: str, since_ts: float, until_ts: float, providers: list[str]) -> dict:
     model_max: dict[str, int] = defaultdict(int)
     for session in data.sessions.values():
@@ -475,12 +485,7 @@ def build_snapshot(data: CollectedData, window_label: str, since_ts: float, unti
                                   "tool_errors", "friction_errors", "hook_denials", "api_errors", "error_categories")}
         for row in top if row["tool_errors"] or row["hook_denials"] or row["api_errors"]
     ][:20]
-    coverage = {provider: asdict(data.coverage[provider]) for provider in providers}
-    statuses = {value["status"] for value in coverage.values()}
-    if statuses & {"observed", "partial_coverage"}:
-        status = "observed" if statuses == {"observed"} else "partial_coverage"
-    else:
-        status = next(value for value in ("parse_failure", "empty_window", "no_sources") if value in statuses)
+    coverage, status = scan_coverage(data, providers)
     duration_hours = (until_ts - since_ts) / 3600
     rows_by_provider = {provider: [] for provider in providers}
     for row in rows:

@@ -20,7 +20,7 @@
 Agent setups degrade through **additive bias** — every rule, hook, skill, plugin, or MCP server stays forever until cold starts balloon, caches thrash, and shell guards stall work. Harness Doctor turns tuning into a measured loop: **measure → diagnose → test one reversible cut → verify**.
 
 - **Built for humans and agents:** Fast triage table + zero-script offline `--html` report for you; compact `< 8 KB` JSON (`harness-doctor.diagnosis/1`) for your agent.
-- **Zero deps, zero network, zero writes by default:** Python 3.10+ stdlib only, strict privacy redaction (reads transcripts locally in memory and never prints, stores, or transmits prompts, replies, commands, or secrets), verified by an [AST gate](tests/test_privacy_and_install.py).
+- **Zero deps, zero network, zero writes by default:** Harness Doctor uses only the Python 3.10+ standard library. An [AST check](tests/test_privacy_and_install.py) guards against network calls and command execution. Aggregate reports omit prompt, command, and result text.
 - **Signal over noise:** Splits harness friction from normal work errors and verifies changes with full-UTC-day 7-day `delta` bands.
 
 <p align="center">
@@ -37,6 +37,19 @@ cd harness-doctor
 ```
 
 `install-skill.sh` symlinks the skill and CLI into this cloned folder, so keep the clone in place (move or delete it and the install breaks). Once installed, ask your agent to **run `harness-doctor`** ([`SKILL.md`](SKILL.md)). On Windows, run `python scripts/harness-doctor`.
+
+## Which repeated steps could become a tool?
+
+From the project directory, run these checks on existing Claude Code and Codex logs.
+
+```sh
+harness-doctor repeats --project .
+harness-doctor repeats --project . --by family --search 'python3 -c' --reveal
+```
+
+The first check ranks identical commands and scripts seen in at least two sessions over seven days. The second finds variants of inline Python and shows where to check the calls and results locally. Compare two examples before you automate a step. If both scripts check the same files against the same rules, a small validator may help. Two unrelated scripts that use Python need separate review.
+
+[Graham Helton’s Atel](https://github.com/grahamhelton/atel) inspired this workflow. Harness Doctor reads existing logs without installing hooks or creating a telemetry database.
 
 ## One-prompt setup audit
 
@@ -64,6 +77,7 @@ Audit my local coding-agent setup (Claude Code, Codex, Gemini/Antigravity, or wh
 | `harness-doctor doctor` | Provider table, consumption pace, top findings, `Suggested cuts`, top threads, and cold-start inventory. Add `--window 7d`, `--errors`, `--json`, `--full`, `--calibrate`, `--save`, or `--html PATH`. |
 | `harness-doctor sessions` | Rank active threads by `context`, `max_context`, `context_share`, `cache`, `friction`, `errors`, `disk`, or `turns`. |
 | `harness-doctor delta --at YYYY-MM-DD --days 7` | Single-pass before/after comparison across full UTC days (add `--metric NAME` and `--html PATH`). |
+| `harness-doctor repeats --project .` | Rank repeated inputs by session count. Use `--by family` for variants, `--search TEXT` for a literal match, or `--reveal` for local file and line references. |
 
 ## Reversible cuts surfaced automatically
 

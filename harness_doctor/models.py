@@ -31,6 +31,17 @@ class TurnMetric:
 
 
 @dataclass(slots=True)
+class Action:
+    project_hash: str
+    family: str
+    input_hash: str
+    call_hash: str
+    source_hash: str
+    call_line: int
+    result_line: int = 0
+
+
+@dataclass(slots=True)
 class ToolMetric:
     timestamp: float
     tool_name: str
@@ -41,6 +52,7 @@ class ToolMetric:
     inner_nonzero_exits: int = 0
     process_wrapper: str | None = None
     hook_call_id: str = ""
+    action: Action | None = None
 
     @property
     def is_error(self) -> bool:
@@ -73,6 +85,7 @@ class PendingCall:
     timestamp: float | None
     name: str
     process_wrapper: str | None = None
+    action: Action | None = None
 
 
 @dataclass(slots=True)

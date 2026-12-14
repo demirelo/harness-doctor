@@ -1,4 +1,4 @@
-"""Three offline commands for local coding-agent logs."""
+"""Offline commands for local coding-agent logs."""
 
 from __future__ import annotations
 
@@ -12,13 +12,13 @@ from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from . import __version__
+from . import __version__, repeats
 from .adapters import ALL_PROVIDER_NAMES, get_adapters
-from .adapters.base import Window
+from .adapters.base import Window, remote_path
 from .delta import METRICS, compute_delta, load_snapshot
 from .findings import Finding, compact_json, diagnose_snapshot, top_threads
 from .inventory import cold_start_inventory
-from .metrics import build_snapshot
+from .metrics import build_snapshot, scan_coverage, utc
 from .models import CollectedData
 from .privacy import (
     LocalLabels, SaltError, SnapshotTargetError, run_salt, write_html_report, write_snapshot, write_thresholds,
@@ -87,6 +87,14 @@ def _parser(json_requested: bool) -> Parser:
     sessions = commands.add_parser("sessions", help="Rank active local sessions", allow_abbrev=False)
     sessions.add_argument("--sort", default="context", help=f"Sort keys: {', '.join(SORTS)}")
     sessions.add_argument("--limit", type=int, default=15)
+    repeat = commands.add_parser("repeats", help="Find repeated commands and scripts within each project",
+                                 allow_abbrev=False)
+    repeat.add_argument("--project", metavar="PATH", help="Match an exact recorded working directory")
+    repeat.add_argument("--search", metavar="TEXT", help="Match a literal substring in command or code inputs")
+    repeat.add_argument("--by", choices=("input", "family"), default="input", help="Group exact inputs or broad families")
+    repeat.add_argument("--min-sessions", type=int, default=2, help="Minimum distinct sessions per group (default 2)")
+    repeat.add_argument("--limit", type=int, default=10, help="Maximum groups to show (default 10)")
+    repeat.add_argument("--reveal", action="store_true", help="Show project and transcript paths with call/result lines")
     delta = commands.add_parser("delta", help="Compare snapshots or adjacent date windows", allow_abbrev=False)
     delta.add_argument("snapshots", nargs="*", metavar="SNAPSHOT")
     delta.add_argument("--at", metavar="YYYY-MM-DD", help="UTC date separating before and after")
@@ -94,17 +102,20 @@ def _parser(json_requested: bool) -> Parser:
     delta.add_argument("--metric", choices=[m.name for m in METRICS], help="Designate a primary metric")
     for command in (doctor, delta):
         command.add_argument("--html", metavar="PATH", help="Save a private self-contained HTML report")
-    for command in (doctor, sessions, delta):
+    for command in (doctor, sessions, delta, repeat):
         command.json_help = json_requested
+        choices = repeats.PROVIDERS if command is repeat else ALL_PROVIDER_NAMES
         command.add_argument("--providers", action="append", metavar="NAME[,NAME]",
-                             help="Select from claude-code, codex, antigravity")
+                             help="Select from " + ", ".join(choices))
         command.add_argument("--json", action="store_true", help="Output JSON")
+    for command in (doctor, sessions, repeat):
+        command.add_argument("--window", default="7d" if command is repeat else "24h",
+                             help="Window length in minutes, hours, days, or weeks (default %(default)s)")
+        command.add_argument("--until", metavar="ISO_DATE_OR_TIME", help="Exclusive end, in local time if no offset")
     for command in (doctor, sessions):
         privacy = command.add_mutually_exclusive_group()
         privacy.add_argument("--reveal", action="store_true", help="Show local project, transcript, MCP, and skill labels")
         privacy.add_argument("--redact", action="store_true", help="Redact private labels even in a terminal")
-        command.add_argument("--window", default="24h", help="Window length in minutes, hours, days, or weeks")
-        command.add_argument("--until", metavar="ISO_DATE_OR_TIME", help="Exclusive end, in local time if no offset")
     return parser
 
 
@@ -135,9 +146,11 @@ def _bounds(label: str, until: str | None) -> tuple[float, float]:
     return start, end
 
 
-def _collect(providers: list[str], salt: str, *windows: Window, labels: LocalLabels | None = None) -> list[CollectedData]:
+def _collect(providers: list[str], salt: str, *windows: Window, labels: LocalLabels | None = None,
+             action_reader: repeats.ActionReader | None = None) -> list[CollectedData]:
     results = [CollectedData() for _ in windows]
     for adapter in get_adapters(providers, salt, labels):
+        adapter.action_reader = action_reader
         for data, part in zip(results, adapter.collect_windows(*windows)):
             data.sessions.update(part.sessions)
             data.coverage.update(part.coverage)
@@ -577,12 +590,57 @@ def _local_doctor(report: dict, findings: list[Finding], labels: LocalLabels) ->
     }, shown
 
 
+def _repeats(args) -> int:
+    if args.limit < 1 or args.min_sessions < 1:
+        raise UsageError("Use positive values for --limit and --min-sessions.")
+    if args.search == "" or args.project == "" or (args.project and remote_path(args.project)):
+        raise UsageError("Use a local --project path and nonempty --search text.")
+    providers = _providers(args.providers) if args.providers else list(repeats.PROVIDERS)
+    if any(provider not in repeats.PROVIDERS for provider in providers):
+        raise UsageError("Use --providers claude-code, codex, or both with repeats.")
+    start, end = _bounds(args.window, args.until)
+    project = Path(os.path.abspath(Path(args.project).expanduser())) if args.project else None
+    salt = run_salt()
+    reader = repeats.ActionReader(salt, project, args.search, args.reveal)
+    data, = _collect(providers, salt, Window(start, end), action_reader=reader)
+    coverage, status = scan_coverage(data, providers)
+    report = repeats.summarize(data, reader, args.by, args.min_sessions, args.limit)
+    report.update(window={"since_utc": utc(start), "until_utc": utc(end)}, coverage=coverage,
+                  coverage_status=status, recovery=RECOVERY.get(status))
+    if args.json:
+        print(json.dumps(report, allow_nan=False))
+    else:
+        _coverage_text(report)
+        print(f"{report['matched_calls']} matched calls | {report['skipped_unknown_project']} missing project | "
+              f"{report['skipped_duplicates']} duplicate copies")
+        print(f"Showing {len(report['groups'])} of {report['total_groups']} groups by {args.by} "
+              f"across at least {args.min_sessions} session(s) per project.")
+        if args.by == "family":
+            print("Families can include unrelated tasks. Check the distinct inputs before proposing a tool.")
+        for row in report["groups"]:
+            label = row.get("project") or row["project_hash"]
+            print(f"  {label}  {row['family']}  {row.get('input_hash', '')}".rstrip())
+            counts = ", ".join(f"{n} {provider}" for provider, n in row["providers"].items())
+            print(f"    {row['calls']} calls ({counts}) in {row['sessions']} sessions "
+                  f"({row['subagent_sessions']} subagent) | {row['distinct_inputs']} distinct inputs")
+            print(f"    Top session {row['top_session_share_pct']}% | {row['tool_errors']} tool errors | "
+                  f"{row['inner_nonzero_exits']} inner nonzero exits")
+            for example in row.get("examples", []):
+                print(f"    {example['provider']}  {example['transcript'] or 'hidden'}  "
+                      f"call line {example['call_line']}  result line {example['result_line']}")
+        if report["groups"] and not args.reveal:
+            print("Use --reveal locally to locate call and result lines in the transcripts.")
+    return 3 if status in RECOVERY else 0
+
+
 def _run(args) -> int:
     if args.version:
         if args.command:
             raise UsageError("Use --version on its own.")
         print(f"harness-doctor {__version__}")
         return 0
+    if args.command == "repeats":
+        return _repeats(args)
     if args.command in ("doctor", "delta") and args.html == "":
         raise SnapshotTargetError("Choose a new --html path or an existing Harness Doctor HTML report.")
     if args.command == "delta":
@@ -709,7 +767,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = parser.parse_args(words)
         if not (args.command or args.version):
-            raise UsageError("Choose doctor, delta, or sessions.")
+            raise UsageError("Choose doctor, delta, sessions, or repeats.")
         return _run(args)
     except (UsageError, SaltError, SnapshotTargetError) as error:
         message = str(error)
