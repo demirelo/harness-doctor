@@ -472,6 +472,7 @@ class PrivacyTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertRegex(model_label(value, salt), r"^model_[a-f0-9]{8}$")
         for value in ("Claude-Opus-5-5", "claude-sonnet-5.5-20261201", "claude-haiku-5-5", "claude-fable-5",
+                      "claude-mythos-5-2",
                       "GPT-6.2-Astra", "gpt-6.2-sol", "gpt-6-luna", "gpt-5-Codex-mini", "gemini-4-neon-high",
                       "o1-preview", "O2-PRO", "o3-mini-high", "o4-medium", "codex-latest", "codex-mini", "codex-6-2"):
             self.assertEqual(model_label(value, salt), value.lower())

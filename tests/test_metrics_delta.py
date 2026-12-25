@@ -332,6 +332,9 @@ class DeltaTests(unittest.TestCase):
     def test_context_defaults_and_cold_start_finding_use_main_threads(self):
         for model, expected in {
             "claude-opus-5-5": 1_000_000, "claude-opus-5.5": 1_000_000,
+            "claude-opus-5-6": 1_000_000, "claude-opus-5": 1_000_000, "claude-opus-5-20260801": 1_000_000,
+            "claude-opus-4-6": 1_000_000, "claude-opus-4-5-20251101": 200_000, "claude-opus-4-20250514": 200_000,
+            "claude-fable-5-2": 1_000_000, "claude-mythos-5-2": 1_000_000,
             "claude-sonnet-5-5": 200_000, "claude-haiku-5-5": 200_000,
             "gpt-6.2-astra": 200_000, "gpt-6.2-sol": 200_000, "gpt-6-luna": 200_000,
             "gemini-4-neon-high": 1_000_000, "model_0a1b2c3d": 0,
