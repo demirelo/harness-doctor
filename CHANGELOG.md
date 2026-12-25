@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Added `repeats` for Claude Code and Codex. It ranks repeated commands and scripts within each project and can show local references to paired calls and results. It uses existing logs and writes no state.
+- Used a 1M context window for Claude Fable, Claude Mythos, and every Claude Opus from 4.6. Only Opus 5.5 had it, so threads on the other models could show as strained at a fifth of the real limit.
 
 ## 0.2.2 · 2026-12-07
 

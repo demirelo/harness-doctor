@@ -214,8 +214,12 @@ class Sample:
 
 def _context_default(model: str) -> int:
     family = model.lower().replace(".", "-").split("-")
-    if family[0] == "gemini" or family[:4] == ["claude", "opus", "5", "5"]:
+    if family[0] == "gemini" or family[:2] in (["claude", "fable"], ["claude", "mythos"]):
         return 1_000_000
+    if family[:2] == ["claude", "opus"]:
+        # Opus has a 1M window from version 4.6. A part with more than two digits is a release date.
+        version = [int(part) for part in family[2:4] if part.isdigit() and len(part) <= 2]
+        return 1_000_000 if version >= [4, 6] else 200_000
     if family[0] in ("claude", "gpt", "o1", "o2", "o3", "o4", "codex"):
         return 200_000
     return 0

@@ -20,7 +20,7 @@ PUBLIC_PLANS = frozenset({"free", "plus", "pro", "max", "team", "enterprise", "e
 
 
 PUBLIC_MODEL = re.compile(
-    r"(?:claude-(?:opus|sonnet|haiku|fable)-\d{1,2}(?:[.-]\d{1,2})?"
+    r"(?:claude-(?:opus|sonnet|haiku|fable|mythos)-\d{1,2}(?:[.-]\d{1,2})?"
     r"|gpt-\d{1,2}(?:\.\d{1,2})?(?:-(?:astra|sol|luna|terra|codex|mini|nano|turbo|pro|preview)){0,2}"
     r"(?:-(?:high|medium|low))?"
     r"|o[1-4](?:-(?:mini|pro|preview))?(?:-(?:high|medium|low))?"
