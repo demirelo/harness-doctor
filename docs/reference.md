@@ -50,7 +50,7 @@ Active UTC dates count turns; partial start/end dates are weighted by elapsed fr
 
 ## Scan cost
 
-The scanner still reads each selected file from the start. For explicit Codex turn IDs, it tracks unpaired usage by stream and token signature. An exact response ID takes precedence. Otherwise, it prefers the newest compatible matching signature and uses a differing signature only when one candidate remains. A large backlog of delayed usage can require extra memory.
+The scanner still reads each selected file from the start. For explicit Codex turn IDs, it keeps unpaired usage records by stream. When multiple records accumulate for a turn, the first search from the opposite stream builds a signature index. An exact response ID takes precedence. Otherwise, it prefers the newest compatible matching signature and uses a differing signature only when one candidate remains. A large backlog of delayed usage can require extra memory.
 
 `sessions --limit N` computes model capacity across the entire window, ranks every session, and builds detailed rows for the requested results. It keeps normalized events and session keys in memory. `doctor --save` streams the full snapshot into a private temporary file before publication. Replacing an existing snapshot still requires reading and validating the old file. See the [reproducible scan measurements](../experiments/001-offline-scans.md).
 

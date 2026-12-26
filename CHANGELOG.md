@@ -5,7 +5,6 @@
 - Indexed pending Codex usage records so long tool loops can reconcile delayed usage without scanning the entire turn for each response.
 - Ranked sessions before building detailed rows and streamed new private snapshots to lower peak memory. The output formats and metric definitions stay the same.
 - Kept Codex quota samples inside their own comparison windows. Withheld quiet Stop-hook advice when Claude Code coverage has gaps.
-
 - Added `repeats` for Claude Code and Codex. It ranks repeated commands and scripts within each project and can show local references to paired calls and results. It uses existing logs and writes no state.
 - Used a 1M context window for Claude Fable, Claude Mythos, and every Claude Opus from 4.6. Only Opus 5.5 had it, so threads on the other models could show as strained at a fifth of the real limit.
 
