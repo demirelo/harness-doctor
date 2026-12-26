@@ -250,10 +250,11 @@ def _context_share(
         else:
             capacity = _context_default(turn.model)
             source = "default" if capacity else "unknown"
-            if capacity and model_max[turn.model] > capacity:
+            peak = model_max.get(turn.model, 0)
+            if capacity and peak > capacity:
                 source = "inferred"
                 capacity = max(capacity, 1_000_000)
-                while model_max[turn.model] > capacity:
+                while peak > capacity:
                     capacity *= 2
         sources.add(source)
         if capacity:
@@ -482,7 +483,8 @@ def rank_sessions(data: CollectedData, until_ts: float, metric: str, limit: int)
         if metric == "tool_errors":
             return sum(tool.is_error for tool in session.tools)
         if metric == "friction_rate":
-            return ratio(sum(tool.error_category in FRICTION for tool in session.tools), len(session.tools))
+            friction = sum(tool.error_category in FRICTION for tool in session.tools if tool.is_error)
+            return ratio(friction, len(session.tools))
         if metric == "cache_read_per_tool":
             return ratio(sum(turn.cache_read_tokens for turn in session.turns), len(session.tools))
         if metric == "max_context_share":

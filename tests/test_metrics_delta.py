@@ -351,6 +351,7 @@ class DeltaTests(unittest.TestCase):
 
     def test_session_rankings_match_snapshot_for_every_sort_and_limit(self):
         from harness_doctor.cli import SORTS
+        from harness_doctor.metrics import rank_sessions
 
         # Exercise cross-provider ties, zero vs missing rates, unknown models,
         # mixed window sources, and inference from a different thread.
@@ -370,6 +371,20 @@ class DeltaTests(unittest.TestCase):
                 category = [None, "permission_denied", "timeout"][(i + j) % 3]
                 session.tools.append(ToolMetric(START + j, "Read", 4.5, category))
             session.pending.append(START + i)
+
+        class SuccessfulTool(ToolMetric):
+            # Check parity with the summary if a provider ever classifies a
+            # recovered error without counting the completed call as failed.
+            @property
+            def is_error(self):
+                return False
+
+        for provider in providers:
+            tied = Session("tied", "project", first_seen_ts=START)
+            tool_type = SuccessfulTool if provider == "codex" else ToolMetric
+            category = "permission_denied" if provider == "codex" else None
+            tied.tools.append(tool_type(START, "Read", 3.0, category))
+            data.sessions[provider, tied.session_hash] = tied
         snapshot = build_snapshot(data, "1d", START, START + DAY, providers)
         end = snapshot["window"]["until_utc"]
         with patch("harness_doctor.cli._collect", return_value=[data]), patch(
@@ -388,6 +403,15 @@ class DeltaTests(unittest.TestCase):
                         for key in ("schema_version", "window", "coverage_status", "coverage"):
                             self.assertEqual(report[key], snapshot[key])
                         self.assertEqual(report["sessions"], ranked[:limit])
+
+        # Both calls succeeded. At limit one the thread with more turns wins.
+        pair = CollectedData({(name, "tied"): data.sessions[name, "tied"] for name in providers[:2]},
+                             data.coverage)
+        pair.sessions["claude-code", "tied"].turns.append(TurnMetric(START, "model", 10, 0, 0, 0))
+        rows = build_snapshot(pair, "1d", START, START + DAY, providers)["sessions"]
+        self.assertEqual([row["friction_rate"] for row in rows], [0, 0])
+        self.assertEqual(rank_sessions(pair, START + DAY, "friction_rate", 1),
+                         [max(rows, key=lambda row: row["turns"])])
 
     def test_context_defaults_and_cold_start_finding_use_main_threads(self):
         for model, expected in {
