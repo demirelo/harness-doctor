@@ -630,6 +630,65 @@ class TestWindowAccounting(unittest.TestCase):
         self.assertLessEqual(checks.call_count, 3 * len(records))
         self.assertEqual([turn.declared_window for turn in turns], list(reversed(range(1000, 1000 + count))))
 
+    def test_codex_single_stream_never_builds_signature_views(self):
+        from unittest.mock import patch
+        from harness_doctor.adapters.codex import _TurnCandidates
+
+        records = [{"timestamp": self.start + n, "type": "token_usage_record", "payload": {
+            "turn_id": f"t{n}" if n < 32 else "batch", "response_id": f"r{n}",
+            "usage": {"input_tokens": 10 + n}}} for n in range(64)]
+        # A response-ID match removes a record from an unsearched batch, even
+        # when its fallback reports a different turn ID.
+        records.append({"timestamp": self.start + 70, "type": "event_msg", "payload": {
+            "type": "token_count", "turn_id": "different", "response_id": "r47",
+            "info": {"last_token_usage": {"input_tokens": 5}, "model_context_window": 123}}})
+        self.write("primary.jsonl", records)
+        with patch.object(_TurnCandidates, "_keys", side_effect=AssertionError("unnecessary index")):
+            turns = CodexAdapter([self.root]).collect(self.start, self.end).turns
+        self.assertEqual(len(turns), 64)
+        self.assertEqual(turns[47].declared_window, 123)
+
+    def test_codex_named_miss_counts_only_anonymous_candidates(self):
+        from harness_doctor.adapters.codex import UsageRecord, _TurnIndex
+        from harness_doctor.models import TurnMetric
+
+        def record(order, response):
+            return UsageRecord(TurnMetric(0, "model", 10, 0, 0, 0), True, response,
+                               "t", (10, 0, 0, 0), order, 0, 0, 0)
+
+        index = _TurnIndex()
+        named, first, second = record(0, "other"), record(1, ""), record(2, "")
+        mismatch = (12, 0, 0, 0)
+        index.add(named)
+        self.assertIsNone(index.find("t", False, "new", named.signature))
+        index.add(first)
+        self.assertIsNone(index.find("t", True, "", first.signature))
+        self.assertIsNone(index.find("t", False, "", mismatch))
+        self.assertIs(index.find("t", False, "new", mismatch), first)
+        index.add(second)
+        self.assertIsNone(index.find("t", False, "new", mismatch))
+        self.assertIs(index.find("t", False, "new", first.signature), second)
+        for item in (first, named, second):
+            index.remove(item)
+        self.assertIsNone(index.find("t", False, "", first.signature))
+
+    def test_codex_checkpoint_removes_record_from_indexed_turn(self):
+        records = [{"timestamp": self.start + n, "type": "token_usage_record", "payload": {
+            "turn_id": "loop", "response_id": f"r{n}", "usage": {"input_tokens": n * 10},
+            "thread_token_usage": {"total_tokens": total},
+        }} for n, total in enumerate((10, 30, 60), 1)]
+        # First search builds the index. The second receipt has no turn ID and
+        # uses a checkpoint. Only the third primary can accept the new usage.
+        for n, (turn, tokens, total) in enumerate((("loop", 10, 10), (None, 20, 30), ("loop", 99, 60)), 1):
+            records.append({"timestamp": self.start + n * 10, "type": "event_msg", "payload": {
+                "type": "token_count", "turn_id": turn, "info": {
+                    "last_token_usage": {"input_tokens": tokens}, "total_token_usage": {"total_tokens": total},
+                    "model_context_window": n * 100,
+                }}})
+        self.write("checkpoints.jsonl", records)
+        turns = CodexAdapter([self.root]).collect(self.start, self.end).turns
+        self.assertEqual([(t.input_tokens, t.declared_window) for t in turns], [(10, 100), (20, 200), (30, 300)])
+
     def test_codex_index_matches_linear_turn_search(self):
         from random import Random
         from unittest.mock import patch

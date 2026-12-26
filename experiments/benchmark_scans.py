@@ -27,6 +27,7 @@ CASES = {
     "long": (0, 1, 0, 6000),
     "delayed": (0, 1, 0, 6000),
     "primary": (0, 1, 0, 6000),
+    "grouped": (0, 1, 0, 6000),
     "repeated": (0, 1, 0, 6000),
 }
 
@@ -72,7 +73,7 @@ def records(provider, session, project, count, case):
             yield {"timestamp": ts + .3, "type": "token_usage_record", "payload": {
                 "turn_id": turn, "response_id": cid, "usage": usage,
                 "thread_token_usage": {"total_tokens": total}}}
-            if case == "primary":
+            if case in ("primary", "grouped"):
                 continue
             fallback = {"timestamp": ts + .4, "type": "event_msg", "payload": {
                 "type": "token_count", "turn_id": turn,
@@ -115,7 +116,7 @@ def run(repo, home, case, command, responses):
     env = {"HOME": str(home), "USERPROFILE": str(home), "PATH": os.environ["PATH"],
            "HARNESS_DOCTOR_SALT": "synthetic-benchmark-only", "PYTHONHASHSEED": "0"}
     args = [sys.executable, str(repo / "scripts/harness-doctor"), *COMMANDS[command], *COMMON]
-    if case in ("long", "delayed", "primary", "repeated"):
+    if case in ("long", "delayed", "primary", "grouped", "repeated"):
         args.extend(["--providers", "codex"])
     snapshot = home / "synthetic.snapshot.json"
     with tempfile.TemporaryFile() as output:
