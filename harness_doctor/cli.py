@@ -17,13 +17,11 @@ from .adapters import ALL_PROVIDER_NAMES, get_adapters
 from .adapters.base import Window, remote_path
 from .delta import METRICS, compute_delta, load_snapshot
 from .findings import Finding, compact_json, diagnose_snapshot, top_threads
-from .inventory import cold_start_inventory
 from .metrics import build_snapshot, rank_sessions, scan_coverage, utc, window_info
 from .models import CollectedData
 from .privacy import (
     LocalLabels, SaltError, SnapshotTargetError, run_salt, write_html_report, write_snapshot, write_thresholds,
 )
-from .report_html import render_delta_html, render_doctor_html
 from .suggestions import suggest_cuts
 from .thresholds import (
     COLD_P50,
@@ -648,6 +646,8 @@ def _run(args) -> int:
         statuses = {side: report[f"{side}_coverage_status"] for side in ("before", "after")}
         report["recovery"] = {side: RECOVERY[status] for side, status in statuses.items() if status in RECOVERY}
         if args.html is not None:
+            from .report_html import render_delta_html
+
             write_html_report(render_delta_html(report, format_value=_format), Path(args.html).expanduser())
         if args.json:
             print(json.dumps(report, allow_nan=False))
@@ -702,6 +702,8 @@ def _run(args) -> int:
         else:
             _sessions_text(report)
     else:
+        from .inventory import cold_start_inventory
+
         report = build_snapshot(data, args.window, start, end, providers)
         status = report["coverage_status"]
         report["recovery"] = RECOVERY.get(status)
@@ -732,6 +734,8 @@ def _run(args) -> int:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
             write_snapshot(report, target, f"doctor-{args.window}-{stamp}")
         if args.html is not None:
+            from .report_html import render_doctor_html
+
             write_html_report(
                 render_doctor_html(
                     report, findings, threads,
