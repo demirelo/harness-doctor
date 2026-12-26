@@ -6,7 +6,7 @@ Detailed contract for terminal/JSON/HTML output, calibration thresholds, transcr
 
 `doctor --json` prints a `harness-doctor.diagnosis/1` object with health, coverage, window bounds, provider summaries, inventory, and up to three findings and threads. Output stays below 8,000 UTF-8 bytes including the newline and uses ASCII escapes for Windows terminals. When the budget trims evidence, `omitted` lists the affected sections or fields. A listed field can still have partial data. Use `--full` for complete detail.
 
-Claude Code provider rows count `stop_hook_runs`, `stop_hook_denials` (Stop/SubagentStop blocks only, never PreToolUse denials), and `stop_hook_duration_ms_sum`. These additive fields keep metric definitions version `4`; snapshots without `stop_hook_denials` never trigger `quiet-stop-hook`.
+Claude Code provider rows count `stop_hook_runs`, `stop_hook_denials` (Stop/SubagentStop blocks only, never PreToolUse denials), and `stop_hook_duration_ms_sum`. These additive fields keep metric definitions version `4`; snapshots without `stop_hook_denials` never trigger `quiet-stop-hook`. The suggestion requires `coverage.claude-code.status` to be `observed` because missing records could hide a block. Gaps in other providers do not suppress this check.
 
 Use `--errors --json` to include tool failure categories, normalized block reasons, top tools, top error threads, and inner Codex exits. Expanded output gives these breakdowns and provider consumption summaries priority over calibration notes, coverage detail, and top threads. Findings give an observed value, threshold, denominator, reversible lever, and verification command. Levers that disable configuration include a safety check.
 
@@ -48,9 +48,15 @@ Active UTC dates count turns; partial start/end dates are weighted by elapsed fr
 - **Inventory:** Covers user rules, hooks, skills (`~/.claude/skills`, `~/.codex/skills`, `~/.gemini/skills`, `~/.agents/skills`), enabled Claude plugins (`enabledPlugins`), and configured vs observed MCP servers. Claude Code also reports observed turn-1 skill counts/tokens and prompt snapshot sizes alongside static inventory. Antigravity reads `~/.gemini/config/hooks.json` and `~/.gemini/antigravity/mcp_config.json`, falling back to `~/.gemini/settings.json`.
 - **Installer paths:** `./scripts/install-skill.sh` links runtime files into `~/.agents/skills`, `~/.claude/skills` (or `$CLAUDE_CONFIG_DIR`), `$CODEX_HOME/skills` when set, `~/.gemini/config/skills` when present, and the CLI into `~/.local/bin` (protecting unmanaged targets unless `--force` is passed).
 
+## Scan cost
+
+The scanner still reads each selected file from the start. For explicit Codex turn IDs, it tracks unpaired usage by stream and token signature. An exact response ID takes precedence. Otherwise, it prefers the newest compatible matching signature and uses a differing signature only when one candidate remains. A large backlog of delayed usage can require extra memory.
+
+`sessions --limit N` computes model capacity across the entire window, ranks every session, and builds detailed rows for the requested results. It keeps normalized events and session keys in memory. `doctor --save` streams the full snapshot into a private temporary file before publication. Replacing an existing snapshot still requires reading and validating the old file. See the [reproducible scan measurements](../experiments/001-offline-scans.md).
+
 ## Compare windows (`delta`)
 
-`delta --at YYYY-MM-DD --days N` scans eligible files once with before window `[at − N days, at)` and after window `[at, min(now, at + N days))` (default `N=7`). While the after window is open, `partial_after: true` withholds cache-per-tool comparisons.
+`delta --at YYYY-MM-DD --days N` scans eligible files once with before window `[at − N days, at)` and after window `[at, min(now, at + N days))` (default `N=7`). Each window includes only its own Codex quota samples. While the after window is open, `partial_after: true` withholds cache-per-tool comparisons.
 
 - **Insufficient data:** `< 20` pooled observations on either side, `< 5` qualifying baseline days, or `< 3` qualifying after days (a qualifying day is a full UTC day with `>= 20` observations).
 - **Within noise:** Movement must be `>= 10%` for tokens/latency or `>= 2` percentage points for rates, cross the baseline daily band, and have a strict majority of qualifying after days cross the same edge.

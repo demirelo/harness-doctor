@@ -84,12 +84,13 @@ Audit my local coding-agent setup (Claude Code, Codex, Gemini/Antigravity, or wh
 - **`unused-mcp`** — configured MCP servers with zero attributed calls over 7 days.
 - **`unused-skills`** — 10+ uncalled skills over 7 days, or 50+ observed turn-1 skills across `~/.claude/skills`, `~/.claude/commands`, `~/.agents/skills`, and `enabledPlugins`.
 - **`hook-dispatcher`** — 4+ configured hook commands that can be consolidated per event/matcher (keeping `Read` unhooked).
-- **`quiet-stop-hook`** — 100+ Stop/SubagentStop hook runs with 0 blocks over 7 days (check for context or log side effects first).
+- **`quiet-stop-hook`** — 100+ Stop/SubagentStop hook runs with 0 blocks over 7 days and observed Claude Code coverage. Preserve safety and approval controls.
 - **`rules-index`** — rules files exceeding `--max-rule-lines` (default `100`).
 - **`long-thread`** — largest active session transcripts totaling `>= 200 MB` (recommending fresh handoffs and `autoCompactWindow` on Claude Code).
 
 ## Docs & License
 
 - [Technical reference](docs/reference.md) — JSON/HTML contract, calibration math, provider accounting, and `delta` verdict rules
+- [Scan benchmarks](experiments/001-offline-scans.md) — reproducible synthetic inputs, results and tradeoffs
 - [Candidate methods](primitives/README.md) — step-by-step reversible cuts and CLI helper isolation flags
 - [Skill definition](SKILL.md) · [Baseline experiment](experiments/000-baseline-telemetry.md) · [Changelog](CHANGELOG.md) · [MIT License](LICENSE)

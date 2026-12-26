@@ -23,15 +23,16 @@ with the same arguments.
 - When `usage-pace` fires, compare token volume, quota use, and activity. Interpret `root_cause` and `drivers` as observational signals. Use a controlled comparison to test one suspected cause.
 - Read `findings[]`. Explain the first finding using its observed value,
   threshold, denominator, and evidence note.
-- Read `suggestions[]` when it is present. Each item is one reversible cut
-  from this scan: an MCP server with no attributed calls, unused or oversized
-  startup skill/command sets (`unused-skills`), four or more hook commands
-  (`hook-dispatcher`), 100 or more Stop/SubagentStop hook runs with zero blocks
-  over seven days (`quiet-stop-hook`; such a hook can still inject context or
-  log output), a rules file over its line budget (`rules-index`), or an
-  oversized long-lived thread (`long-thread`, >=200 MB). Windows shorter than
-  seven days suppress unused-MCP, quiet-Stop-hook, and static unused-skill cuts (though observed
-  startup listings >=50 skills still surface). Apply none until the user
+- Read `suggestions[]` when it is present. Candidates include MCP servers
+  with no attributed calls, unused or oversized startup skill sets
+  (`unused-skills`), four or more hook commands (`hook-dispatcher`), a rules
+  file over its line budget (`rules-index`), or an oversized long-lived thread
+  (`long-thread`, >=200 MB). The `quiet-stop-hook` check requires observed
+  Claude Code coverage and at least 100 Stop/SubagentStop runs without a block
+  over seven days. Keep safety and approval controls in place. Check for
+  context injection and logging before testing any optional change.
+  Windows shorter than seven days suppress unused-MCP, quiet-Stop-hook and
+  static unused-skill cuts. Startup listings of 50 or more skills still surface. Apply none until the user
   agrees. Plain `doctor` prints every suggestion. Compact `--json` trims the
   repeated `safety` text first (`suggestions.safety` in `omitted`), then drops
   suggestions from the end to stay within the size budget (`suggestions` in
