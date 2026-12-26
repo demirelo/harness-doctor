@@ -349,6 +349,46 @@ class DeltaTests(unittest.TestCase):
             quota = report["consumption"]["by_provider"]["codex"]["quota"]
             self.assertEqual((quota["max_used_percent"], quota["limit_hits"]), expected)
 
+    def test_session_rankings_match_snapshot_for_every_sort_and_limit(self):
+        from harness_doctor.cli import SORTS
+
+        # Exercise cross-provider ties, zero vs missing rates, unknown models,
+        # mixed window sources, and inference from a different thread.
+        providers = ["codex", "claude-code", "antigravity"]
+        data = CollectedData(coverage={provider: Coverage([], status="observed") for provider in providers})
+        for i in reversed(range(19)):
+            provider = providers[i % len(providers)]
+            session = Session(f"s{i}", "project", transcript_bytes=(i % 4) * 1700, first_seen_ts=START)
+            data.sessions[provider, session.session_hash] = session
+            for j in range(i % 5):
+                tokens = 250_000 if i == 11 else (i % 4) * 45_000
+                session.turns.append(TurnMetric(
+                    START + j, "unknown" if i == 6 else "gpt-5", tokens, 500 * (i % 3), 0, 3,
+                    declared_window=300_000 if j == 2 else 0, is_cold_start=j == 0,
+                ))
+            for j in range(i % 4):
+                category = [None, "permission_denied", "timeout"][(i + j) % 3]
+                session.tools.append(ToolMetric(START + j, "Read", 4.5, category))
+            session.pending.append(START + i)
+        snapshot = build_snapshot(data, "1d", START, START + DAY, providers)
+        end = snapshot["window"]["until_utc"]
+        with patch("harness_doctor.cli._collect", return_value=[data]), patch(
+            "harness_doctor.cli.build_snapshot", side_effect=AssertionError("sessions built a diagnosis")
+        ):
+            for sort, metric in SORTS.items():
+                ranked = sorted(snapshot["sessions"], key=lambda row: (
+                    row[metric] is not None, row[metric] or 0, row["turns"],
+                ), reverse=True)
+                for limit in (0, 1, 7, 25):
+                    with self.subTest(sort=sort, limit=limit):
+                        code, out, err = self.cli("sessions", "--sort", sort, "--limit", str(limit),
+                                                  "--window", "1d", "--until", end, "--json")
+                        self.assertEqual((code, err), (0, ""))
+                        report = json.loads(out)
+                        for key in ("schema_version", "window", "coverage_status", "coverage"):
+                            self.assertEqual(report[key], snapshot[key])
+                        self.assertEqual(report["sessions"], ranked[:limit])
+
     def test_context_defaults_and_cold_start_finding_use_main_threads(self):
         for model, expected in {
             "claude-opus-5-5": 1_000_000, "claude-opus-5.5": 1_000_000,

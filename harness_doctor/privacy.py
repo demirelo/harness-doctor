@@ -267,13 +267,18 @@ def _publish_to_target(temporary: Path, target: Path, validator, refusal_message
     os.replace(temporary, target)
 
 
-def _write_private_temp(directory: Path, prefix: str, content: str, publish) -> None:
+def _write_private_temp(directory: Path, prefix: str, content: str | dict, publish) -> None:
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     descriptor, filename = tempfile.mkstemp(dir=directory, prefix=prefix)
     temporary = Path(filename)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            stream.write(content)
+            if isinstance(content, str):
+                stream.write(content)
+            else:
+                # Stream large snapshots into the private staging file, before publication.
+                json.dump(content, stream, indent=2, allow_nan=False)
+                stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
         publish(temporary)
@@ -281,7 +286,7 @@ def _write_private_temp(directory: Path, prefix: str, content: str, publish) -> 
         temporary.unlink(missing_ok=True)
 
 
-def write_snapshot(content: str, target: Path | None, stem: str) -> None:
+def write_snapshot(content: str | dict, target: Path | None, stem: str) -> None:
     """Write a private 0600 JSON snapshot, refusing unrelated existing targets."""
     directory = target.parent if target is not None else state_dir() / "snapshots"
 

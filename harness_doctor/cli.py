@@ -12,13 +12,13 @@ from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from . import __version__, repeats
+from . import SCHEMA_VERSION, __version__, repeats
 from .adapters import ALL_PROVIDER_NAMES, get_adapters
 from .adapters.base import Window, remote_path
 from .delta import METRICS, compute_delta, load_snapshot
 from .findings import Finding, compact_json, diagnose_snapshot, top_threads
 from .inventory import cold_start_inventory
-from .metrics import build_snapshot, scan_coverage, utc
+from .metrics import build_snapshot, rank_sessions, scan_coverage, utc, window_info
 from .models import CollectedData
 from .privacy import (
     LocalLabels, SaltError, SnapshotTargetError, run_salt, write_html_report, write_snapshot, write_thresholds,
@@ -689,22 +689,22 @@ def _run(args) -> int:
     reveal = args.reveal or not (args.json or args.redact) and sys.stdout.isatty()
     labels = LocalLabels(salt) if reveal else None
     data, = _collect(providers, salt, Window(start, end), labels=labels)
-    report = build_snapshot(data, args.window, start, end, providers)
-    status = report["coverage_status"]
-    report["recovery"] = RECOVERY.get(status)
     if args.command == "sessions":
-        sort_key = SORTS[args.sort]
-        ranked = sorted(report["sessions"], key=lambda row: (
-            row[sort_key] is not None, row[sort_key] or 0, row["turns"],
-        ), reverse=True)
-        report = {key: report[key] for key in ("schema_version", "window", "coverage_status", "coverage", "recovery")}
-        rows = ranked[:args.limit]
-        report.update({"sort": args.sort, "sessions": [_local_row(row, labels) for row in rows] if labels else rows})
+        coverage, status = scan_coverage(data, providers)
+        rows = rank_sessions(data, end, SORTS[args.sort], args.limit)
+        report = {
+            "schema_version": SCHEMA_VERSION, "window": window_info(args.window, start, end),
+            "coverage_status": status, "coverage": coverage, "recovery": RECOVERY.get(status),
+            "sort": args.sort, "sessions": [_local_row(row, labels) for row in rows] if labels else rows,
+        }
         if args.json:
             print(json.dumps(report, allow_nan=False))
         else:
             _sessions_text(report)
     else:
+        report = build_snapshot(data, args.window, start, end, providers)
+        status = report["coverage_status"]
+        report["recovery"] = RECOVERY.get(status)
         report["cold_start_inventory"] = cold_start_inventory(
             providers, args.max_rule_lines, data, salt, duration_hours=report["window"]["duration_hours"],
             cold_p50={provider: row[COLD_P50] for provider, row in report["by_provider"].items()}, labels=labels,
@@ -730,8 +730,7 @@ def _run(args) -> int:
         if save is not None:
             target = None if save is True else Path(save).expanduser()
             stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-            write_snapshot(json.dumps(report, indent=2, allow_nan=False) + "\n",
-                           target, f"doctor-{args.window}-{stamp}")
+            write_snapshot(report, target, f"doctor-{args.window}-{stamp}")
         if args.html is not None:
             write_html_report(
                 render_doctor_html(

@@ -225,15 +225,20 @@ def _context_default(model: str) -> int:
     return 0
 
 
+def _model_maxima(data: CollectedData) -> dict[str, int]:
+    maxima = defaultdict(int)
+    for session in data.sessions.values():
+        for turn in session.turns:
+            if not turn.declared_window:
+                maxima[turn.model] = max(maxima[turn.model], turn.context_tokens)
+    return maxima
+
+
 def _context_share(
     turns: list[TurnMetric],
+    model_max: dict[str, int],
     daily: dict[str, list[float]] | None = None,
-    model_max: dict[str, int] | None = None,
 ) -> dict:
-    undeclared_max = defaultdict(int, model_max or {})
-    for turn in turns:
-        if not turn.declared_window:
-            undeclared_max[turn.model] = max(undeclared_max[turn.model], turn.context_tokens)
     shares = []
     sources = set()
     capacities = set()
@@ -245,10 +250,10 @@ def _context_share(
         else:
             capacity = _context_default(turn.model)
             source = "default" if capacity else "unknown"
-            if capacity and undeclared_max[turn.model] > capacity:
+            if capacity and model_max[turn.model] > capacity:
                 source = "inferred"
                 capacity = max(capacity, 1_000_000)
-                while undeclared_max[turn.model] > capacity:
+                while model_max[turn.model] > capacity:
                     capacity *= 2
         sources.add(source)
         if capacity:
@@ -458,16 +463,58 @@ def scan_coverage(data: CollectedData, providers: list[str]) -> tuple[dict, str]
     return coverage, status
 
 
+def window_info(label: str, since: float, until: float) -> dict:
+    return {"label": label, "since_utc": utc(since), "until_utc": utc(until),
+            "duration_hours": (until - since) / 3600}
+
+
+def rank_sessions(data: CollectedData, until_ts: float, metric: str, limit: int) -> list[dict]:
+    """Rank on the requested metric, then compute the full rows only for winners."""
+    if not limit:
+        return []
+    maxima = _model_maxima(data)
+
+    def value(session: Session):
+        if metric == "turns":
+            return len(session.turns)
+        if metric == "transcript_bytes":
+            return session.transcript_bytes
+        if metric == "tool_errors":
+            return sum(tool.is_error for tool in session.tools)
+        if metric == "friction_rate":
+            return ratio(sum(tool.error_category in FRICTION for tool in session.tools), len(session.tools))
+        if metric == "cache_read_per_tool":
+            return ratio(sum(turn.cache_read_tokens for turn in session.turns), len(session.tools))
+        if metric == "max_context_share":
+            return _context_share(session.turns, maxima)[metric]
+        contexts = [turn.context_tokens for turn in session.turns if turn.context_tokens]
+        if metric == "max_context_tokens":
+            return max(contexts, default=0)
+        if metric == "avg_context_tokens":
+            return ratio(sum(contexts), len(contexts))
+        raise ValueError("Unknown session metric")
+
+    def rank(key):
+        session = data.sessions[key]
+        score = value(session)
+        return score is not None, score or 0, len(session.turns)
+
+    # Snapshot rows start in provider/hash order. Stable sorting preserves that tie-break.
+    keys = sorted(data.sessions)
+    keys.sort(key=rank, reverse=True)
+    rows = []
+    for key in keys[:limit]:
+        session = data.sessions[key]
+        rows.append(_session_summary(key[0], session, until_ts, _context_share(session.turns, maxima)))
+    return rows
+
+
 def build_snapshot(data: CollectedData, window_label: str, since_ts: float, until_ts: float, providers: list[str]) -> dict:
-    model_max: dict[str, int] = defaultdict(int)
-    for session in data.sessions.values():
-        for turn in session.turns:
-            if not turn.declared_window:
-                model_max[turn.model] = max(model_max[turn.model], turn.context_tokens)
+    model_max = _model_maxima(data)
     thread_context = {}
     for key, session in data.sessions.items():
         daily_shares = defaultdict(list)
-        thread_context[key] = _context_share(session.turns, daily_shares, model_max), daily_shares
+        thread_context[key] = _context_share(session.turns, model_max, daily_shares), daily_shares
     overall, daily = _summaries(data.sessions, thread_context)
     by_provider, daily_by_provider, breakdown = {}, {}, {}
     for provider in providers:
@@ -490,7 +537,6 @@ def build_snapshot(data: CollectedData, window_label: str, since_ts: float, unti
         for row in top if row["tool_errors"] or row["hook_denials"] or row["api_errors"]
     ][:20]
     coverage, status = scan_coverage(data, providers)
-    duration_hours = (until_ts - since_ts) / 3600
     rows_by_provider = {provider: [] for provider in providers}
     for row in rows:
         rows_by_provider[row["provider"]].append(row)
@@ -516,12 +562,7 @@ def build_snapshot(data: CollectedData, window_label: str, since_ts: float, unti
         "privacy": SNAPSHOT_PRIVACY.copy(),
         "metric_definitions_version": METRIC_DEFINITIONS_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
-        "window": {
-            "label": window_label,
-            "since_utc": utc(since_ts),
-            "until_utc": utc(until_ts),
-            "duration_hours": duration_hours,
-        },
+        "window": window_info(window_label, since_ts, until_ts),
         "providers": providers,
         "coverage_status": status,
         "coverage": coverage,
