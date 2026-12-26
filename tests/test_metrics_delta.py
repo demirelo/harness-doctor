@@ -329,6 +329,26 @@ class DeltaTests(unittest.TestCase):
                 self.assertEqual(self.cli("delta", "--at", "2026-01-02", "--providers", "codex", "--json")[0], 0)
             self.assertEqual(parse.call_count, 1)
 
+    def test_single_pass_quota_samples_stay_in_their_window(self):
+        self.codex.mkdir(parents=True)
+        events = [
+            {"timestamp": ts, "type": "event_msg", "payload": {
+                "type": "token_count", "info": {"last_token_usage": {"input_tokens": 50}},
+                "rate_limits": {"primary": {"window_minutes": 300, "used_percent": used}},
+            }}
+            for ts, used in ((START - 1, 5), (START, 100), (START + DAY, 10))
+        ]
+        path = self.codex / "quota.jsonl"
+        path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        os.utime(path, (START + DAY, START + DAY))
+        adapter = CodexAdapter([self.codex], salt="fixture")
+        windows = Window(START - DAY, START), Window(START, START + DAY)
+        for window, data, expected in zip(windows, adapter.collect_windows(*windows), ((5, 0), (100, 1))):
+            self.assertEqual(data.sessions, adapter.collect(window.since, window.until).sessions)
+            report = build_snapshot(data, "1d", window.since, window.until, ["codex"])
+            quota = report["consumption"]["by_provider"]["codex"]["quota"]
+            self.assertEqual((quota["max_used_percent"], quota["limit_hits"]), expected)
+
     def test_context_defaults_and_cold_start_finding_use_main_threads(self):
         for model, expected in {
             "claude-opus-5-5": 1_000_000, "claude-opus-5.5": 1_000_000,
@@ -926,6 +946,20 @@ class SuggestionTests(unittest.TestCase):
         self.assertEqual((cuts[0]["metric"], cuts[0]["path"]), ("hook_latency_p50_ms", PATHS["claude-code"]["hooks"]))
         self.assertIn("injects context or logs output", cuts[0]["action"])
         self.assertNotIn("unused", cuts[0]["action"])
+
+    def test_quiet_stop_hook_requires_observed_claude_coverage(self):
+        report = self.stop_scan(hours=168, stop_blocks=0)
+        report["coverage_status"] = "partial_coverage"
+        report["coverage"]["codex"] = {"status": "no_sources"}
+        cut, = suggest_cuts(report)
+        self.assertEqual(cut["id"], "quiet-stop-hook")
+        self.assertIn("safety", cut["action"])
+        self.assertIn("approval", cut["action"])
+        report["cold_start_inventory"]["by_provider"]["claude-code"]["rules"] = {"lines_over_budget": 2}
+        for status in ("partial_coverage", "parse_failure", "empty_window", "no_sources"):
+            with self.subTest(status=status):
+                report["coverage"]["claude-code"]["status"] = status
+                self.assertEqual([item["id"] for item in suggest_cuts(report)], ["rules-index"])
 
     def test_quiet_stop_hook_needs_zero_blocks_a_week_and_current_fields(self):
         self.assertEqual(suggest_cuts(self.stop_scan(hours=168, stop_blocks=1)), [])

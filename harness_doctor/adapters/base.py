@@ -262,6 +262,7 @@ class Adapter:
             compactions=[ts for ts in session.compactions if window.contains(ts)],
             api_errors=[ts for ts in session.api_errors if window.contains(ts)],
             usage=[event for event in session.usage if window.contains(event.timestamp)],
+            quota_samples=[sample for sample in session.quota_samples if window.contains(sample.timestamp)],
             startup_attachments={key: event for key, event in session.startup_attachments.items()
                                  if window.contains(event.timestamp)},
             identified_turns={key: replace(turn) for key, turn in session.identified_turns.items()},

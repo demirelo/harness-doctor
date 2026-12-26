@@ -106,7 +106,10 @@ def suggest_cuts(snapshot: dict) -> list[dict]:
         stop_row = by_provider.get(provider) or {}
         stop_runs = stop_row.get("stop_hook_runs")
         stop_denials = stop_row.get("stop_hook_denials")
-        if (hours >= MIN_STOP_HOOK_WINDOW_HOURS and isinstance(stop_runs, int)
+        # Missing Claude records could hide a block. Gaps in other providers are irrelevant.
+        coverage = snapshot.get("coverage", {}).get(provider, {})
+        if (provider == "claude-code" and coverage.get("status") == "observed"
+                and hours >= MIN_STOP_HOOK_WINDOW_HOURS and isinstance(stop_runs, int)
                 and stop_runs >= QUIET_STOP_HOOK_RUNS_AT and isinstance(stop_denials, int) and stop_denials == 0):
             dur_ms = stop_row.get("stop_hook_duration_ms_sum")
             duration = (f" ({dur_ms / 1000:.1f}s total recorded duration)."
@@ -115,8 +118,8 @@ def suggest_cuts(snapshot: dict) -> list[dict]:
                 "quiet-stop-hook", provider,
                 f"{stop_runs:,} Stop hook runs had 0 blocking decisions in this window" + duration,
                 "Review Stop and SubagentStop hooks in settings.json and project .claude/settings.local.json. "
-                "Check whether any hook injects context or logs output you rely on; if not, back up settings "
-                "and disable it, then measure hook latency.",
+                "Keep safety and approval controls in place. Check whether each hook injects context or logs output. "
+                "With approval, back up settings and test one optional change. Compare latency and verify behavior.",
                 paths["hooks"], "hook_latency_p50_ms",
             ))
         over = (inv.get("rules") or {}).get("lines_over_budget")
