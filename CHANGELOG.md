@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0 · 2026-12-27
+
 - Indexed pending Codex usage records so long tool loops can reconcile delayed usage without scanning the entire turn for each response.
 - Ranked sessions before building detailed rows and streamed new private snapshots to lower peak memory. The output formats and metric definitions stay the same.
 - Kept Codex quota samples inside their own comparison windows. Withheld quiet Stop-hook advice when Claude Code coverage has gaps.
