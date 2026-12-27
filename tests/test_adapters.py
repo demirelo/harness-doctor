@@ -588,6 +588,147 @@ class TestWindowAccounting(unittest.TestCase):
         data = CodexAdapter([self.root]).collect(self.start, self.end)
         self.assertEqual([turn.context_tokens for turn in data.turns], [10, 20, 20, 30, 40, 40])
 
+    def test_codex_turn_order_and_replayed_response_ids(self):
+        def primary(n, response, turn="t"):
+            return {"timestamp": self.start + n, "type": "token_usage_record", "payload": {
+                "turn_id": turn, "response_id": response, "usage": {"input_tokens": 10}}}
+
+        def fallback(n, tokens, capacity, response=None):
+            return {"timestamp": self.start + n, "type": "event_msg", "payload": {
+                "type": "token_count", "turn_id": "t", "response_id": response,
+                "info": {"last_token_usage": {"input_tokens": tokens}, "model_context_window": capacity}}}
+
+        self.write("loop.jsonl", [
+            primary(1, "a", None), primary(2, "b"), primary(3, "a"),
+            # A acquired its turn ID last. Prefer A for the exact signature,
+            # then B as the only remaining candidate despite the changed usage.
+            fallback(10, 10, 100), fallback(20, 12, 200),
+            fallback(21, 10, 300, "a"), fallback(22, 10, 400, "a"),
+            fallback(30, 10, 500), primary(40, "c"),
+        ])
+        turns = CodexAdapter([self.root]).collect(self.start, self.end).turns
+        self.assertEqual([(t.timestamp - self.start, t.declared_window) for t in turns],
+                         [(1, 100), (2, 200), (40, 500)])
+
+    def test_codex_delayed_identical_signatures_pair_newest_once(self):
+        from unittest.mock import patch
+        from harness_doctor.adapters.codex import UsageRecord
+
+        count = 64
+        usage = {"input_tokens": 100}
+        records = [{"type": "token_usage_record", "timestamp": self.start + n / 2, "payload": {
+            "turn_id": "loop", "response_id": f"r{n}", "usage": usage,
+        }} for n in range(count)]
+        records.extend({"type": "event_msg", "timestamp": self.start + 40 + n / 2, "payload": {
+            "type": "token_count", "turn_id": "loop",
+            "info": {"last_token_usage": usage, "model_context_window": 1000 + n},
+        }} for n in range(count))
+        self.write("batch.jsonl", records)
+        # Detect reintroduction of a per-response history scan without a wall-clock threshold.
+        with patch.object(UsageRecord, "can_pair", autospec=True, side_effect=UsageRecord.can_pair) as checks:
+            turns = CodexAdapter([self.root]).collect(self.start, self.end).turns
+        self.assertLessEqual(checks.call_count, 3 * len(records))
+        self.assertEqual([turn.declared_window for turn in turns], list(reversed(range(1000, 1000 + count))))
+
+    def test_codex_single_stream_never_builds_signature_views(self):
+        from unittest.mock import patch
+        from harness_doctor.adapters.codex import _TurnCandidates
+
+        records = [{"timestamp": self.start + n, "type": "token_usage_record", "payload": {
+            "turn_id": f"t{n}" if n < 32 else "batch", "response_id": f"r{n}",
+            "usage": {"input_tokens": 10 + n}}} for n in range(64)]
+        # A response-ID match removes a record from an unsearched batch, even
+        # when its fallback reports a different turn ID.
+        records.append({"timestamp": self.start + 70, "type": "event_msg", "payload": {
+            "type": "token_count", "turn_id": "different", "response_id": "r47",
+            "info": {"last_token_usage": {"input_tokens": 5}, "model_context_window": 123}}})
+        self.write("primary.jsonl", records)
+        with patch.object(_TurnCandidates, "_keys", side_effect=AssertionError("unnecessary index")):
+            turns = CodexAdapter([self.root]).collect(self.start, self.end).turns
+        self.assertEqual(len(turns), 64)
+        self.assertEqual(turns[47].declared_window, 123)
+
+    def test_codex_named_miss_counts_only_anonymous_candidates(self):
+        from harness_doctor.adapters.codex import UsageRecord, _TurnIndex
+        from harness_doctor.models import TurnMetric
+
+        def record(order, response):
+            return UsageRecord(TurnMetric(0, "model", 10, 0, 0, 0), True, response,
+                               "t", (10, 0, 0, 0), order, 0, 0, 0)
+
+        index = _TurnIndex()
+        named, first, second = record(0, "other"), record(1, ""), record(2, "")
+        mismatch = (12, 0, 0, 0)
+        index.add(named)
+        self.assertIsNone(index.find("t", False, "new", named.signature))
+        index.add(first)
+        self.assertIsNone(index.find("t", True, "", first.signature))
+        self.assertIsNone(index.find("t", False, "", mismatch))
+        self.assertIs(index.find("t", False, "new", mismatch), first)
+        index.add(second)
+        self.assertIsNone(index.find("t", False, "new", mismatch))
+        self.assertIs(index.find("t", False, "new", first.signature), second)
+        for item in (first, named, second):
+            index.remove(item)
+        self.assertIsNone(index.find("t", False, "", first.signature))
+
+    def test_codex_checkpoint_removes_record_from_indexed_turn(self):
+        records = [{"timestamp": self.start + n, "type": "token_usage_record", "payload": {
+            "turn_id": "loop", "response_id": f"r{n}", "usage": {"input_tokens": n * 10},
+            "thread_token_usage": {"total_tokens": total},
+        }} for n, total in enumerate((10, 30, 60), 1)]
+        # First search builds the index. The second receipt has no turn ID and
+        # uses a checkpoint. Only the third primary can accept the new usage.
+        for n, (turn, tokens, total) in enumerate((("loop", 10, 10), (None, 20, 30), ("loop", 99, 60)), 1):
+            records.append({"timestamp": self.start + n * 10, "type": "event_msg", "payload": {
+                "type": "token_count", "turn_id": turn, "info": {
+                    "last_token_usage": {"input_tokens": tokens}, "total_token_usage": {"total_tokens": total},
+                    "model_context_window": n * 100,
+                }}})
+        self.write("checkpoints.jsonl", records)
+        turns = CodexAdapter([self.root]).collect(self.start, self.end).turns
+        self.assertEqual([(t.input_tokens, t.declared_window) for t in turns], [(10, 100), (20, 200), (30, 300)])
+
+    def test_codex_index_matches_linear_turn_search(self):
+        from random import Random
+        from unittest.mock import patch
+
+        class LinearIndex:
+            def __init__(self):
+                self.items = []
+
+            def add(self, record):
+                self.items.append(record)
+
+            def remove(self, record):
+                pass  # can_pair filters already paired records
+
+            def find(self, turn_id, primary, response, signature):
+                eligible = [x for x in self.items if x.turn_id == turn_id and x.can_pair(primary, response, turn_id)]
+                return next((x for x in reversed(eligible) if x.signature == signature),
+                            eligible[0] if len(eligible) == 1 else None)
+
+        rng = Random(17)
+        records = []
+        for n in range(500):
+            primary = rng.choice([True, False])
+            usage = {"input_tokens": rng.randrange(1, 9), "output_tokens": rng.randrange(1, 3)}
+            payload = {"turn_id": rng.choice(["a", "a", "b", None]),
+                       "response_id": rng.choice([None, f"r{n}", f"r{rng.randrange(50)}"])}
+            if primary:
+                payload["usage"] = usage
+            else:
+                payload.update(type="token_count", info={"last_token_usage": usage,
+                                                         "model_context_window": 1000 + n})
+            records.append({"timestamp": self.start + n / 5, "payload": payload,
+                            "type": "token_usage_record" if primary else "event_msg"})
+        self.write("mixed.jsonl", records)
+        adapter = CodexAdapter([self.root], salt="fixture")
+        windows = Window(self.start, self.start + 50), Window(self.start + 50, self.end)
+        with patch("harness_doctor.adapters.codex._TurnIndex", LinearIndex):
+            expected = adapter.collect_windows(*windows)
+        self.assertEqual(adapter.collect_windows(*windows), expected)
+
     def test_codex_delayed_checkpoints_keep_primary_date_and_distinct_repeated_usage(self):
         midnight = (self.start // 86400 + 1) * 86400
         usage = {"input_tokens": 200, "cached_input_tokens": 160, "output_tokens": 5}

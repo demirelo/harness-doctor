@@ -329,6 +329,90 @@ class DeltaTests(unittest.TestCase):
                 self.assertEqual(self.cli("delta", "--at", "2026-01-02", "--providers", "codex", "--json")[0], 0)
             self.assertEqual(parse.call_count, 1)
 
+    def test_single_pass_quota_samples_stay_in_their_window(self):
+        self.codex.mkdir(parents=True)
+        events = [
+            {"timestamp": ts, "type": "event_msg", "payload": {
+                "type": "token_count", "info": {"last_token_usage": {"input_tokens": 50}},
+                "rate_limits": {"primary": {"window_minutes": 300, "used_percent": used}},
+            }}
+            for ts, used in ((START - 1, 5), (START, 100), (START + DAY, 10))
+        ]
+        path = self.codex / "quota.jsonl"
+        path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        os.utime(path, (START + DAY, START + DAY))
+        adapter = CodexAdapter([self.codex], salt="fixture")
+        windows = Window(START - DAY, START), Window(START, START + DAY)
+        for window, data, expected in zip(windows, adapter.collect_windows(*windows), ((5, 0), (100, 1))):
+            self.assertEqual(data.sessions, adapter.collect(window.since, window.until).sessions)
+            report = build_snapshot(data, "1d", window.since, window.until, ["codex"])
+            quota = report["consumption"]["by_provider"]["codex"]["quota"]
+            self.assertEqual((quota["max_used_percent"], quota["limit_hits"]), expected)
+
+    def test_session_rankings_match_snapshot_for_every_sort_and_limit(self):
+        from harness_doctor.cli import SORTS
+        from harness_doctor.metrics import rank_sessions
+
+        # Exercise cross-provider ties, zero vs missing rates, unknown models,
+        # mixed window sources, and inference from a different thread.
+        providers = ["codex", "claude-code", "antigravity"]
+        data = CollectedData(coverage={provider: Coverage([], status="observed") for provider in providers})
+        for i in reversed(range(19)):
+            provider = providers[i % len(providers)]
+            session = Session(f"s{i}", "project", transcript_bytes=(i % 4) * 1700, first_seen_ts=START)
+            data.sessions[provider, session.session_hash] = session
+            for j in range(i % 5):
+                tokens = 250_000 if i == 11 else (i % 4) * 45_000
+                session.turns.append(TurnMetric(
+                    START + j, "unknown" if i == 6 else "gpt-5", tokens, 500 * (i % 3), 0, 3,
+                    declared_window=300_000 if j == 2 else 0, is_cold_start=j == 0,
+                ))
+            for j in range(i % 4):
+                category = [None, "permission_denied", "timeout"][(i + j) % 3]
+                session.tools.append(ToolMetric(START + j, "Read", 4.5, category))
+            session.pending.append(START + i)
+
+        class SuccessfulTool(ToolMetric):
+            # Check parity with the summary if a provider ever classifies a
+            # recovered error without counting the completed call as failed.
+            @property
+            def is_error(self):
+                return False
+
+        for provider in providers:
+            tied = Session("tied", "project", first_seen_ts=START)
+            tool_type = SuccessfulTool if provider == "codex" else ToolMetric
+            category = "permission_denied" if provider == "codex" else None
+            tied.tools.append(tool_type(START, "Read", 3.0, category))
+            data.sessions[provider, tied.session_hash] = tied
+        snapshot = build_snapshot(data, "1d", START, START + DAY, providers)
+        end = snapshot["window"]["until_utc"]
+        with patch("harness_doctor.cli._collect", return_value=[data]), patch(
+            "harness_doctor.cli.build_snapshot", side_effect=AssertionError("sessions built a diagnosis")
+        ):
+            for sort, metric in SORTS.items():
+                ranked = sorted(snapshot["sessions"], key=lambda row: (
+                    row[metric] is not None, row[metric] or 0, row["turns"],
+                ), reverse=True)
+                for limit in (0, 1, 7, 25):
+                    with self.subTest(sort=sort, limit=limit):
+                        code, out, err = self.cli("sessions", "--sort", sort, "--limit", str(limit),
+                                                  "--window", "1d", "--until", end, "--json")
+                        self.assertEqual((code, err), (0, ""))
+                        report = json.loads(out)
+                        for key in ("schema_version", "window", "coverage_status", "coverage"):
+                            self.assertEqual(report[key], snapshot[key])
+                        self.assertEqual(report["sessions"], ranked[:limit])
+
+        # Both calls succeeded. At limit one the thread with more turns wins.
+        pair = CollectedData({(name, "tied"): data.sessions[name, "tied"] for name in providers[:2]},
+                             data.coverage)
+        pair.sessions["claude-code", "tied"].turns.append(TurnMetric(START, "model", 10, 0, 0, 0))
+        rows = build_snapshot(pair, "1d", START, START + DAY, providers)["sessions"]
+        self.assertEqual([row["friction_rate"] for row in rows], [0, 0])
+        self.assertEqual(rank_sessions(pair, START + DAY, "friction_rate", 1),
+                         [max(rows, key=lambda row: row["turns"])])
+
     def test_context_defaults_and_cold_start_finding_use_main_threads(self):
         for model, expected in {
             "claude-opus-5-5": 1_000_000, "claude-opus-5.5": 1_000_000,
@@ -926,6 +1010,20 @@ class SuggestionTests(unittest.TestCase):
         self.assertEqual((cuts[0]["metric"], cuts[0]["path"]), ("hook_latency_p50_ms", PATHS["claude-code"]["hooks"]))
         self.assertIn("injects context or logs output", cuts[0]["action"])
         self.assertNotIn("unused", cuts[0]["action"])
+
+    def test_quiet_stop_hook_requires_observed_claude_coverage(self):
+        report = self.stop_scan(hours=168, stop_blocks=0)
+        report["coverage_status"] = "partial_coverage"
+        report["coverage"]["codex"] = {"status": "no_sources"}
+        cut, = suggest_cuts(report)
+        self.assertEqual(cut["id"], "quiet-stop-hook")
+        self.assertIn("safety", cut["action"])
+        self.assertIn("approval", cut["action"])
+        report["cold_start_inventory"]["by_provider"]["claude-code"]["rules"] = {"lines_over_budget": 2}
+        for status in ("partial_coverage", "parse_failure", "empty_window", "no_sources"):
+            with self.subTest(status=status):
+                report["coverage"]["claude-code"]["status"] = status
+                self.assertEqual([item["id"] for item in suggest_cuts(report)], ["rules-index"])
 
     def test_quiet_stop_hook_needs_zero_blocks_a_week_and_current_fields(self):
         self.assertEqual(suggest_cuts(self.stop_scan(hours=168, stop_blocks=1)), [])

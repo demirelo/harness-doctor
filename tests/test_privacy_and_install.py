@@ -654,6 +654,24 @@ class PrivacyTests(unittest.TestCase):
         for row in threads:
             self.assertRegex(row["model"], r"^model_[a-f0-9]{8}$")
 
+    def test_streamed_snapshot_matches_json_and_cleans_up_on_encoding_failure(self):
+        from harness_doctor.privacy import write_snapshot
+
+        target = self.temp / "report.json"
+        report = {"sessions": [{"count": 3, "label": "☃"}]}
+        write_snapshot(report, target, "test")
+        expected = json.dumps(report, indent=2, allow_nan=False) + "\n"
+        self.assertEqual(target.read_text(encoding="utf-8"), expected)
+        report["sessions"].append({"count": float("nan")})
+        with self.assertRaises(ValueError):
+            write_snapshot(report, target, "test")
+        self.assertEqual(target.read_text(encoding="utf-8"), expected)
+        fresh = self.temp / "new.json"
+        with self.assertRaises(ValueError):
+            write_snapshot(report, fresh, "test")
+        self.assertFalse(fresh.exists())
+        self.assertEqual(list(self.temp.glob(".snapshot-*")), [])
+
     def test_save_refuses_non_snapshots_and_can_replace_a_valid_snapshot(self):
         path = self.temp / "private-save-canary.json"
         args = ("doctor", "--json", "--save", str(path))

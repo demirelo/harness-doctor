@@ -6,7 +6,7 @@ import json
 import math
 import os
 import re
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 
 from ..errors import code_mode_receipts, tool_outcome
@@ -37,6 +37,110 @@ class UsageRecord:
         return (not self.paired and self.primary != primary
                 and not (response and self.response and response != self.response)
                 and not (turn_id and self.turn_id and turn_id != self.turn_id))
+
+
+class _TurnCandidates:
+    """Unpaired usage records in the order they acquired an explicit turn ID.
+
+    Response IDs take precedence. On a response lookup miss, an incoming named
+    response can only pair with anonymous records. An anonymous response can
+    pair with either. Keep both views, indexed by signature and by turn alone.
+    """
+
+    def __init__(self):
+        self.buckets: dict[tuple, UsageRecord | OrderedDict[int, UsageRecord]] = {}
+
+    @staticmethod
+    def _keys(record: UsageRecord):
+        for anonymous_only in ((False,) if record.response else (False, True)):
+            for signature in (None, record.signature):
+                yield anonymous_only, signature
+
+    def add(self, record: UsageRecord) -> None:
+        for key in self._keys(record):
+            bucket = self.buckets.get(key)
+            if bucket is None:
+                # Most turns and signatures have just one pending observation.
+                self.buckets[key] = record
+                continue
+            if isinstance(bucket, UsageRecord):
+                # Linked order avoids re-scanning deleted entries when many
+                # delayed records with the same signature drain newest first.
+                bucket = self.buckets[key] = OrderedDict([(bucket.order, bucket)])
+            bucket[record.order] = record
+
+    def remove(self, record: UsageRecord) -> None:
+        for key in self._keys(record):
+            bucket = self.buckets[key]
+            if isinstance(bucket, UsageRecord):
+                assert bucket is record
+                del self.buckets[key]
+            else:
+                del bucket[record.order]
+                if len(bucket) == 1:
+                    self.buckets[key] = next(iter(bucket.values()))
+
+    def find(self, response: str, signature: tuple) -> UsageRecord | None:
+        anonymous_only = bool(response)
+        exact = self.buckets.get((anonymous_only, signature))
+        if exact is not None:
+            return exact if isinstance(exact, UsageRecord) else next(reversed(exact.values()))
+        candidates = self.buckets.get((anonymous_only, None))
+        return candidates if isinstance(candidates, UsageRecord) else None
+
+
+class _TurnIndex:
+    """Index a backlog only when the opposite stream actually needs to search it."""
+
+    def __init__(self):
+        # Each stream maps turn IDs to a singleton, a pending group in registration
+        # order, or a searchable group. Records can also leave via response ID.
+        self.streams: tuple[dict, dict] = {}, {}
+
+    def add(self, record: UsageRecord) -> None:
+        stream = self.streams[record.primary]
+        current = stream.get(record.turn_id)
+        if current is None:
+            stream[record.turn_id] = record
+        elif isinstance(current, UsageRecord):
+            stream[record.turn_id] = {current.order: current, record.order: record}
+        elif isinstance(current, dict):
+            current[record.order] = record
+        else:
+            current.add(record)
+
+    def remove(self, record: UsageRecord) -> None:
+        stream = self.streams[record.primary]
+        current = stream[record.turn_id]
+        if isinstance(current, UsageRecord):
+            assert current is record
+        elif isinstance(current, dict):
+            del current[record.order]
+            if current:
+                return
+        else:
+            current.remove(record)
+            if current.buckets:
+                return
+        del stream[record.turn_id]
+
+    def find(self, turn_id: str, primary: bool, response: str, signature: tuple) -> UsageRecord | None:
+        stream = self.streams[not primary]
+        current = stream.get(turn_id)
+        if current is None:
+            return None
+        if isinstance(current, UsageRecord):
+            # Named response IDs were already resolved, leaving only anonymous
+            # candidates for an incoming named response. Usage may differ.
+            if response and current.response:
+                return None
+            return current if current.can_pair(primary, response, turn_id) else None
+        if isinstance(current, dict):
+            pending = current
+            current = stream[turn_id] = _TurnCandidates()
+            for record in pending.values():
+                current.add(record)
+        return current.find(response, signature)
 
 
 def _identity(key: str, *sources: dict) -> str:
@@ -151,7 +255,7 @@ class CodexAdapter(Adapter):
         tool_count = 0
         observations = []
         by_response = {}
-        by_turn = defaultdict(list)
+        by_turn = _TurnIndex()
         checkpoints = {}
         paired_through = {True: -1, False: -1}
         counter_offset = None
@@ -265,11 +369,7 @@ class CodexAdapter(Adapter):
                               tool_count, declared_window=declared)
             match = by_response.get(response)
             if match is None and turn_id:
-                candidates = [candidate for candidate in by_turn[turn_id]
-                              if candidate.can_pair(primary, response, turn_id)]
-                match = next((candidate for candidate in reversed(candidates) if candidate.signature == signature), None)
-                if match is None and len(candidates) == 1:
-                    match = candidates[0]
+                match = by_turn.find(turn_id, primary, response, signature)
             if match is None:
                 # Compare the streams in transcript order. Primary and fallback
                 # cumulative counters can have different origins in a resumed log.
@@ -293,6 +393,9 @@ class CodexAdapter(Adapter):
                         break
             if match is not None:
                 if match.primary != primary:
+                    # Remove using the original stream, signature and response before promotion.
+                    if match.turn_id and not match.paired:
+                        by_turn.remove(match)
                     paired_through[match.primary] = max(paired_through[match.primary], match.order)
                     paired_through[primary] = len(observations) - 1
                     if total and match.total:
@@ -322,7 +425,8 @@ class CodexAdapter(Adapter):
                 by_response[response] = match
             if turn_id and not match.turn_id:
                 match.turn_id = turn_id
-                by_turn[turn_id].append(match)
+                if not match.paired:
+                    by_turn.add(match)
             previous = match
 
         dropped = set()
